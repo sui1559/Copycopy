@@ -24,4 +24,16 @@ class ChineseConverterTest {
         assertEquals("台湾平台软件网路资料", ChineseConverter.toSimplified("臺灣平臺軟體網路資料", enabled = true).replace("网络", "网路"))
         assertEquals("网络", ChineseConverter.toSimplified("網路", enabled = true))
     }
+
+    @Test
+    fun convertsCharactersOutsidePhraseTable() {
+        assertEquals("主角", ChineseConverter.toSimplified("主角", enabled = true))
+        assertEquals("考试", ChineseConverter.toSimplified("考試", enabled = true))
+        assertEquals("表示", ChineseConverter.toSimplified("表示", enabled = true))
+        assertEquals("迅速", ChineseConverter.toSimplified("迅速", enabled = true))
+        assertEquals("面临", ChineseConverter.toSimplified("面臨", enabled = true))
+        assertEquals("自己", ChineseConverter.toSimplified("自己", enabled = true))
+        assertEquals("东西", ChineseConverter.toSimplified("東西", enabled = true))
+        assertEquals("线索", ChineseConverter.toSimplified("線索", enabled = true))
+    }
 }
