@@ -10,8 +10,12 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateCentroid
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -60,11 +64,14 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.Key
@@ -73,10 +80,14 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
+import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.ViewModel
@@ -534,18 +545,11 @@ fun MangaReaderScreen(
             }
             activeChapter != null -> {
                 if (settings.mangaReadMode == MangaReadMode.WEBTOON) {
-                    var stripScale by remember { mutableFloatStateOf(1f) }
+                    var zoomedPageKey by remember { mutableStateOf<String?>(null) }
                     LazyColumn(
                         state = listState,
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .pointerInput(Unit) {
-                                detectTapGestures(
-                                    onTap = { showControls = !showControls },
-                                    onDoubleTap = { stripScale = if (stripScale > 1.2f) 1f else 2f },
-                                )
-                            }
-                            .graphicsLayer(scaleX = stripScale, scaleY = stripScale),
+                        userScrollEnabled = zoomedPageKey == null,
+                        modifier = Modifier.fillMaxSize(),
                     ) {
                         items(webtoonRows, key = { it.rowKey }) { row ->
                             when (row) {
@@ -565,10 +569,16 @@ fun MangaReaderScreen(
                                     }
                                 }
                                 is WebtoonRow.PageItem -> {
-                                    MangaPageImage(
+                                    val pageKey = row.chapterId + ":" + row.page.index
+                                    ZoomableMangaContent(
                                         page = row.page,
-                                        contentScale = ContentScale.FillWidth,
+                                        fillWidth = true,
+                                        resetKey = pageKey,
                                         modifier = Modifier.fillMaxWidth(),
+                                        onTapCenter = { showControls = !showControls },
+                                        onZoomChanged = { zoomed ->
+                                            zoomedPageKey = if (zoomed) pageKey else null
+                                        },
                                     )
                                 }
                             }
@@ -617,18 +627,25 @@ fun MangaReaderScreen(
                     }
                 } else {
                     val isRtl = settings.mangaReadMode == MangaReadMode.RIGHT_TO_LEFT
+                    var pagerZoomed by remember(activeChapter.chapterId) { mutableStateOf(false) }
                     HorizontalPager(
                         state = pagerState,
                         reverseLayout = isRtl,
+                        userScrollEnabled = !pagerZoomed,
                         modifier = Modifier.fillMaxSize(),
                     ) { pageIndex ->
                         val page = activeChapter.pages.getOrNull(pageIndex)
                         if (page != null) {
-                            ZoomableMangaPage(
+                            ZoomableMangaContent(
                                 page = page,
+                                fillWidth = false,
+                                resetKey = activeChapter.chapterId + ":" + page.index,
+                                modifier = Modifier.fillMaxSize(),
+                                isActive = pageIndex == pagerState.currentPage,
                                 onTapLeft = { stepPage(if (isRtl) 1 else -1) },
                                 onTapCenter = { showControls = !showControls },
                                 onTapRight = { stepPage(if (isRtl) -1 else 1) },
+                                onZoomChanged = { pagerZoomed = it },
                             )
                         }
                     }
@@ -854,49 +871,134 @@ fun MangaReaderScreen(
 }
 
 @Composable
-private fun ZoomableMangaPage(
+private fun ZoomableMangaContent(
     page: MangaPage,
-    onTapLeft: () -> Unit,
-    onTapCenter: () -> Unit,
-    onTapRight: () -> Unit,
+    fillWidth: Boolean,
+    resetKey: Any,
+    modifier: Modifier = Modifier,
+    isActive: Boolean = true,
+    onTapLeft: (() -> Unit)? = null,
+    onTapCenter: (() -> Unit)? = null,
+    onTapRight: (() -> Unit)? = null,
+    onZoomChanged: ((Boolean) -> Unit)? = null,
 ) {
-    var scale by remember(page.index) { mutableFloatStateOf(1f) }
-    var offset by remember(page.index) { mutableStateOf(Offset.Zero) }
+    var scale by remember(resetKey) { mutableFloatStateOf(1f) }
+    var offset by remember(resetKey) { mutableStateOf(Offset.Zero) }
+    var imageSize by remember(resetKey) { mutableStateOf(Size.Zero) }
+    var viewportSize by remember(resetKey) { mutableStateOf(IntSize.Zero) }
+
+    val currentOnZoomChanged by rememberUpdatedState(onZoomChanged)
+    val currentOnTapLeft by rememberUpdatedState(onTapLeft)
+    val currentOnTapCenter by rememberUpdatedState(onTapCenter)
+    val currentOnTapRight by rememberUpdatedState(onTapRight)
+
+    val viewport = Size(
+        viewportSize.width.toFloat().coerceAtLeast(1f),
+        viewportSize.height.toFloat().coerceAtLeast(1f),
+    )
+    val contentSize = remember(viewport, imageSize, fillWidth) {
+        if (fillWidth) fillWidthImageSize(viewport, imageSize)
+        else fittedImageSize(viewport, imageSize)
+    }
+
+    fun notifyZoom(oldScale: Float, newScale: Float) {
+        if (oldScale <= 1.001f && newScale > 1.001f) currentOnZoomChanged?.invoke(true)
+        if (oldScale > 1.001f && newScale <= 1.001f) currentOnZoomChanged?.invoke(false)
+    }
+
+    fun applyZoom(newScale: Float, centroid: Offset, pan: Offset = Offset.Zero) {
+        val oldScale = scale
+        val (clampedScale, newOffset) = zoomMangaOffset(
+            oldOffset = offset,
+            oldScale = oldScale,
+            newScale = newScale,
+            centroid = centroid,
+            viewport = viewport,
+            content = contentSize,
+            pan = pan,
+        )
+        scale = clampedScale
+        offset = newOffset
+        notifyZoom(oldScale, clampedScale)
+    }
+
+    fun applyPan(pan: Offset) {
+        offset = clampMangaPan(offset + pan, viewport, contentSize, scale)
+    }
+
+    fun toggleDoubleTap(tap: Offset) {
+        val newScale = if (scale > 1.2f) 1f else 2.4f
+        applyZoom(newScale, tap)
+    }
+
+    LaunchedEffect(isActive) {
+        if (!isActive && scale > 1.001f) {
+            val oldScale = scale
+            scale = 1f
+            offset = Offset.Zero
+            notifyZoom(oldScale, 1f)
+        }
+    }
+
+    LaunchedEffect(contentSize, viewportSize) {
+        if (scale > 1.001f) {
+            offset = clampMangaPan(offset, viewport, contentSize, scale)
+        }
+    }
+
+    DisposableEffect(resetKey) {
+        onDispose {
+            if (scale > 1.001f) currentOnZoomChanged?.invoke(false)
+        }
+    }
 
     Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .pointerInput(page.index) {
-                detectTransformGestures { _, pan, zoom, _ ->
-                    val nextScale = (scale * zoom).coerceIn(1f, 4f)
-                    scale = nextScale
-                    offset = if (nextScale > 1f) {
-                        Offset(
-                            x = (offset.x + pan.x).coerceIn(-600f, 600f),
-                            y = (offset.y + pan.y).coerceIn(-900f, 900f),
-                        )
-                    } else {
-                        Offset.Zero
+        modifier = modifier
+            .clipToBounds()
+            .onSizeChanged { viewportSize = it }
+            .pointerInput(resetKey, contentSize, viewportSize) {
+                awaitEachGesture {
+                    awaitFirstDown(requireUnconsumed = false)
+                    var hadMultiplePointers = false
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val pressed = event.changes.count { it.pressed }
+                        if (pressed == 0) break
+
+                        if (pressed >= 2) {
+                            hadMultiplePointers = true
+                            val zoom = event.calculateZoom()
+                            val pan = event.calculatePan()
+                            val centroid = event.calculateCentroid(useCurrent = true)
+                            if (zoom != 1f || pan != Offset.Zero) {
+                                applyZoom(scale * zoom, centroid, pan)
+                                event.changes.forEach { change ->
+                                    if (change.positionChanged()) change.consume()
+                                }
+                            }
+                        } else if (hadMultiplePointers || scale > 1.001f) {
+                            // One-finger panning only while zoomed (or right after a pinch),
+                            // so ordinary single-finger drags still scroll the reader.
+                            val change = event.changes.firstOrNull { it.pressed } ?: break
+                            val pan = change.positionChange()
+                            if (pan != Offset.Zero) {
+                                applyPan(pan)
+                                change.consume()
+                            }
+                        }
                     }
                 }
             }
-            .pointerInput(page.index) {
+            .pointerInput(resetKey, contentSize, viewportSize) {
                 detectTapGestures(
-                    onDoubleTap = {
-                        if (scale > 1.2f) {
-                            scale = 1f
-                            offset = Offset.Zero
-                        } else {
-                            scale = 2.4f
-                        }
-                    },
-                    onTap = { tapOffset ->
-                        val w = size.width.toFloat().coerceAtLeast(1f)
-                        val ratio = tapOffset.x / w
+                    onDoubleTap = { tap -> toggleDoubleTap(tap) },
+                    onTap = { tap ->
+                        val width = size.width.toFloat().coerceAtLeast(1f)
+                        val ratio = tap.x / width
                         when {
-                            ratio < 0.30f -> onTapLeft()
-                            ratio > 0.70f -> onTapRight()
-                            else -> onTapCenter()
+                            ratio < 0.30f && currentOnTapLeft != null -> currentOnTapLeft?.invoke()
+                            ratio > 0.70f && currentOnTapRight != null -> currentOnTapRight?.invoke()
+                            else -> currentOnTapCenter?.invoke()
                         }
                     },
                 )
@@ -905,9 +1007,9 @@ private fun ZoomableMangaPage(
     ) {
         MangaPageImage(
             page = page,
-            contentScale = ContentScale.Fit,
-            modifier = Modifier
-                .fillMaxSize()
+            contentScale = if (fillWidth) ContentScale.FillWidth else ContentScale.Fit,
+            onImageSize = { imageSize = it },
+            modifier = (if (fillWidth) Modifier.fillMaxWidth() else Modifier.fillMaxSize())
                 .graphicsLayer(
                     scaleX = scale,
                     scaleY = scale,
@@ -923,6 +1025,7 @@ private fun MangaPageImage(
     page: MangaPage,
     contentScale: ContentScale,
     modifier: Modifier = Modifier,
+    onImageSize: ((Size) -> Unit)? = null,
 ) {
     val model: Any = remember(page.localPath, page.imageUrl) {
         page.localPath?.let { File(it) } ?: page.imageUrl
@@ -932,6 +1035,12 @@ private fun MangaPageImage(
         contentDescription = "第 ${page.index + 1} 页",
         contentScale = contentScale,
         modifier = modifier,
+        onSuccess = { state ->
+            val intrinsic = state.painter.intrinsicSize
+            if (intrinsic.width > 0f && intrinsic.height > 0f) {
+                onImageSize?.invoke(intrinsic)
+            }
+        },
         loading = {
             Box(
                 modifier = Modifier
