@@ -10,18 +10,27 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateCentroid
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.requiredHeight
+import androidx.compose.foundation.layout.requiredWidth
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
@@ -60,12 +69,16 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
@@ -73,11 +86,18 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
+import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import kotlin.math.roundToInt
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -370,6 +390,13 @@ class MangaReaderViewModel @Inject constructor(
     }
 }
 
+private data class StripZoomSnapshot(
+    val scale: Float,
+    val offsetX: Float,
+    val firstVisibleIndex: Int,
+    val firstVisibleOffset: Int,
+)
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MangaReaderScreen(
@@ -534,82 +561,208 @@ fun MangaReaderScreen(
             }
             activeChapter != null -> {
                 if (settings.mangaReadMode == MangaReadMode.WEBTOON) {
-                    var stripScale by remember { mutableFloatStateOf(1f) }
-                    LazyColumn(
-                        state = listState,
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .pointerInput(Unit) {
-                                detectTapGestures(
-                                    onTap = { showControls = !showControls },
-                                    onDoubleTap = { stripScale = if (stripScale > 1.2f) 1f else 2f },
-                                )
-                            }
-                            .graphicsLayer(scaleX = stripScale, scaleY = stripScale),
-                    ) {
-                        items(webtoonRows, key = { it.rowKey }) { row ->
-                            when (row) {
-                                is WebtoonRow.ChapterBanner -> {
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .background(Color(0xFF16181D))
-                                            .padding(horizontal = 16.dp, vertical = 22.dp),
-                                        contentAlignment = Alignment.Center,
-                                    ) {
-                                        Text(
-                                            text = "——  下一话：${row.chapterName}（共 ${row.pageCount} 页）  ——",
-                                            color = Color.White.copy(alpha = 0.85f),
-                                            style = MaterialTheme.typography.labelLarge,
-                                        )
-                                    }
-                                }
-                                is WebtoonRow.PageItem -> {
-                                    MangaPageImage(
-                                        page = row.page,
-                                        contentScale = ContentScale.FillWidth,
-                                        modifier = Modifier.fillMaxWidth(),
-                                    )
-                                }
+                    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+                        val viewportWidthPx = constraints.maxWidth.toFloat()
+                        val viewportWidth = maxWidth
+                        val viewportHeight = maxHeight
+                        var stripScale by remember { mutableFloatStateOf(1f) }
+                        var stripOffsetX by remember { mutableFloatStateOf(0f) }
+                        var zoomSnapshot by remember { mutableStateOf<StripZoomSnapshot?>(null) }
+                        val currentRows by rememberUpdatedState(webtoonRows)
+
+                        LaunchedEffect(state.activeChapterId) {
+                            zoomSnapshot = null
+                        }
+
+                        LaunchedEffect(viewportWidthPx) {
+                            if (stripScale > 1.001f) {
+                                val maxOffset = viewportWidthPx * (stripScale - 1f) / 2f
+                                stripOffsetX = stripOffsetX.coerceIn(-maxOffset, maxOffset)
                             }
                         }
 
-                        // Seamless bottom loading / end indicator
-                        item(key = "seamless_tail") {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(vertical = 28.dp, horizontal = 20.dp),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                when {
-                                    state.isAppendingNext -> {
-                                        Row(verticalAlignment = Alignment.CenterVertically) {
-                                            CircularProgressIndicator(
-                                                color = Color.White,
-                                                modifier = Modifier.size(20.dp),
-                                                strokeWidth = 2.dp,
-                                            )
-                                            Spacer(Modifier.width(10.dp))
-                                            Text("正在无缝加载下一话...", color = Color.White.copy(alpha = 0.85f))
-                                        }
-                                    }
-                                    state.appendError != null -> {
-                                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                            Text(state.appendError!!, color = Color.White.copy(alpha = 0.7f))
-                                            Spacer(Modifier.height(8.dp))
-                                            OutlinedButton(onClick = viewModel::loadNextChapterSeamless) {
-                                                Text("重试加载下一话", color = Color.White)
+                        fun applyStripZoom(
+                            requestedScale: Float,
+                            previousCentroid: Offset,
+                            pan: Offset,
+                        ) {
+                            val oldScale = stripScale
+                            val newScale = requestedScale.coerceIn(1f, 4f)
+                            val ratio = newScale / oldScale
+                            val newOffsetX = stripOffsetAfterZoom(
+                                oldOffsetX = stripOffsetX,
+                                oldScale = oldScale,
+                                newScale = newScale,
+                                centroidX = previousCentroid.x,
+                                panX = pan.x,
+                                viewportWidth = viewportWidthPx,
+                            )
+
+                            val anchor = listState.layoutInfo.visibleItemsInfo.firstOrNull { item ->
+                                previousCentroid.y >= item.offset &&
+                                    previousCentroid.y < item.offset + item.size
+                            }
+                            if (anchor != null) {
+                                val isPage = currentRows.getOrNull(anchor.index) is WebtoonRow.PageItem
+                                val itemRatio = if (isPage) ratio else 1f
+                                listState.requestScrollToItem(
+                                    anchor.index,
+                                    stripScrollOffsetAfterZoom(
+                                        deltaInItem = previousCentroid.y - anchor.offset,
+                                        itemScaleRatio = itemRatio,
+                                        targetY = previousCentroid.y + pan.y,
+                                    ),
+                                )
+                            }
+
+                            stripScale = newScale
+                            stripOffsetX = newOffsetX
+                        }
+
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .clipToBounds()
+                                .pointerInput(viewportWidthPx) {
+                                    awaitEachGesture {
+                                        awaitFirstDown(requireUnconsumed = false)
+                                        var hadMultiplePointers = false
+                                        while (true) {
+                                            val event = awaitPointerEvent()
+                                            val pressed = event.changes.count { it.pressed }
+                                            if (pressed == 0) break
+
+                                            if (pressed >= 2) {
+                                                hadMultiplePointers = true
+                                                val zoom = event.calculateZoom()
+                                                val pan = event.calculatePan()
+                                                val centroid = event.calculateCentroid(useCurrent = false)
+                                                if (zoom != 1f || pan != Offset.Zero) {
+                                                    zoomSnapshot = null
+                                                    applyStripZoom(stripScale * zoom, centroid, pan)
+                                                    event.changes.forEach { change ->
+                                                        if (change.positionChanged()) change.consume()
+                                                    }
+                                                }
+                                            } else if (hadMultiplePointers || stripScale > 1.001f) {
+                                                val change = event.changes.firstOrNull { it.pressed } ?: break
+                                                val pan = change.positionChange()
+                                                if (pan != Offset.Zero) {
+                                                    val maxOffset = viewportWidthPx * (stripScale - 1f) / 2f
+                                                    stripOffsetX = (stripOffsetX + pan.x).coerceIn(-maxOffset, maxOffset)
+                                                    if (pan.y != 0f) {
+                                                        listState.dispatchRawDelta(-pan.y)
+                                                    }
+                                                    change.consume()
+                                                }
                                             }
                                         }
                                     }
-                                    state.hasNextAfterTail -> {
-                                        OutlinedButton(onClick = viewModel::loadNextChapterSeamless) {
-                                            Text("继续下滑或点击无缝加载下一话", color = Color.White)
+                                }
+                                .pointerInput(viewportWidthPx) {
+                                    detectTapGestures(
+                                        onTap = { showControls = !showControls },
+                                        onDoubleTap = { tap ->
+                                            if (stripScale > 1.2f) {
+                                                val snapshot = zoomSnapshot
+                                                if (snapshot != null) {
+                                                    stripScale = snapshot.scale
+                                                    stripOffsetX = snapshot.offsetX
+                                                    listState.requestScrollToItem(
+                                                        snapshot.firstVisibleIndex,
+                                                        snapshot.firstVisibleOffset,
+                                                    )
+                                                    zoomSnapshot = null
+                                                } else {
+                                                    applyStripZoom(1f, tap, Offset.Zero)
+                                                }
+                                            } else {
+                                                zoomSnapshot = StripZoomSnapshot(
+                                                    scale = stripScale,
+                                                    offsetX = stripOffsetX,
+                                                    firstVisibleIndex = listState.firstVisibleItemIndex,
+                                                    firstVisibleOffset = listState.firstVisibleItemScrollOffset,
+                                                )
+                                                applyStripZoom(2.5f, tap, Offset.Zero)
+                                            }
+                                        },
+                                    )
+                                },
+                            contentAlignment = Alignment.TopCenter,
+                        ) {
+                            LazyColumn(
+                                state = listState,
+                                userScrollEnabled = stripScale <= 1.001f,
+                                modifier = Modifier
+                                    .offset { IntOffset(stripOffsetX.roundToInt(), 0) }
+                                    .requiredWidth(viewportWidth * stripScale)
+                                    .requiredHeight(viewportHeight),
+                            ) {
+                                items(webtoonRows, key = { it.rowKey }) { row ->
+                                    when (row) {
+                                        is WebtoonRow.ChapterBanner -> {
+                                            Box(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .background(Color(0xFF16181D))
+                                                    .padding(horizontal = 16.dp, vertical = 22.dp),
+                                                contentAlignment = Alignment.Center,
+                                            ) {
+                                                Text(
+                                                    text = "——  下一话：${row.chapterName}（共 ${row.pageCount} 页）  ——",
+                                                    color = Color.White.copy(alpha = 0.85f),
+                                                    style = MaterialTheme.typography.labelLarge,
+                                                )
+                                            }
+                                        }
+                                        is WebtoonRow.PageItem -> {
+                                            StripZoomedPage(
+                                                page = row.page,
+                                                scale = stripScale,
+                                                viewportWidth = viewportWidth,
+                                            )
                                         }
                                     }
-                                    else -> {
-                                        Text("已经看到最新一话了", color = Color.White.copy(alpha = 0.6f))
+                                }
+
+                                // Seamless bottom loading / end indicator
+                                item(key = "seamless_tail") {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(vertical = 28.dp, horizontal = 20.dp),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        when {
+                                            state.isAppendingNext -> {
+                                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                                    CircularProgressIndicator(
+                                                        color = Color.White,
+                                                        modifier = Modifier.size(20.dp),
+                                                        strokeWidth = 2.dp,
+                                                    )
+                                                    Spacer(Modifier.width(10.dp))
+                                                    Text("正在无缝加载下一话...", color = Color.White.copy(alpha = 0.85f))
+                                                }
+                                            }
+                                            state.appendError != null -> {
+                                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                                    Text(state.appendError!!, color = Color.White.copy(alpha = 0.7f))
+                                                    Spacer(Modifier.height(8.dp))
+                                                    OutlinedButton(onClick = viewModel::loadNextChapterSeamless) {
+                                                        Text("重试加载下一话", color = Color.White)
+                                                    }
+                                                }
+                                            }
+                                            state.hasNextAfterTail -> {
+                                                OutlinedButton(onClick = viewModel::loadNextChapterSeamless) {
+                                                    Text("继续下滑或点击无缝加载下一话", color = Color.White)
+                                                }
+                                            }
+                                            else -> {
+                                                Text("已经看到最新一话了", color = Color.White.copy(alpha = 0.6f))
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -617,18 +770,25 @@ fun MangaReaderScreen(
                     }
                 } else {
                     val isRtl = settings.mangaReadMode == MangaReadMode.RIGHT_TO_LEFT
+                    var pagerZoomed by remember(activeChapter.chapterId) { mutableStateOf(false) }
                     HorizontalPager(
                         state = pagerState,
                         reverseLayout = isRtl,
+                        userScrollEnabled = !pagerZoomed,
                         modifier = Modifier.fillMaxSize(),
                     ) { pageIndex ->
                         val page = activeChapter.pages.getOrNull(pageIndex)
                         if (page != null) {
-                            ZoomableMangaPage(
+                            ZoomableMangaContent(
                                 page = page,
+                                fillWidth = false,
+                                resetKey = activeChapter.chapterId + ":" + page.index,
+                                modifier = Modifier.fillMaxSize(),
+                                isActive = pageIndex == pagerState.currentPage,
                                 onTapLeft = { stepPage(if (isRtl) 1 else -1) },
                                 onTapCenter = { showControls = !showControls },
                                 onTapRight = { stepPage(if (isRtl) -1 else 1) },
+                                onZoomChanged = { pagerZoomed = it },
                             )
                         }
                     }
@@ -854,49 +1014,134 @@ fun MangaReaderScreen(
 }
 
 @Composable
-private fun ZoomableMangaPage(
+private fun ZoomableMangaContent(
     page: MangaPage,
-    onTapLeft: () -> Unit,
-    onTapCenter: () -> Unit,
-    onTapRight: () -> Unit,
+    fillWidth: Boolean,
+    resetKey: Any,
+    modifier: Modifier = Modifier,
+    isActive: Boolean = true,
+    onTapLeft: (() -> Unit)? = null,
+    onTapCenter: (() -> Unit)? = null,
+    onTapRight: (() -> Unit)? = null,
+    onZoomChanged: ((Boolean) -> Unit)? = null,
 ) {
-    var scale by remember(page.index) { mutableFloatStateOf(1f) }
-    var offset by remember(page.index) { mutableStateOf(Offset.Zero) }
+    var scale by remember(resetKey) { mutableFloatStateOf(1f) }
+    var offset by remember(resetKey) { mutableStateOf(Offset.Zero) }
+    var imageSize by remember(resetKey) { mutableStateOf(Size.Zero) }
+    var viewportSize by remember(resetKey) { mutableStateOf(IntSize.Zero) }
+
+    val currentOnZoomChanged by rememberUpdatedState(onZoomChanged)
+    val currentOnTapLeft by rememberUpdatedState(onTapLeft)
+    val currentOnTapCenter by rememberUpdatedState(onTapCenter)
+    val currentOnTapRight by rememberUpdatedState(onTapRight)
+
+    val viewport = Size(
+        viewportSize.width.toFloat().coerceAtLeast(1f),
+        viewportSize.height.toFloat().coerceAtLeast(1f),
+    )
+    val contentSize = remember(viewport, imageSize, fillWidth) {
+        if (fillWidth) fillWidthImageSize(viewport, imageSize)
+        else fittedImageSize(viewport, imageSize)
+    }
+
+    fun notifyZoom(oldScale: Float, newScale: Float) {
+        if (oldScale <= 1.001f && newScale > 1.001f) currentOnZoomChanged?.invoke(true)
+        if (oldScale > 1.001f && newScale <= 1.001f) currentOnZoomChanged?.invoke(false)
+    }
+
+    fun applyZoom(newScale: Float, centroid: Offset, pan: Offset = Offset.Zero) {
+        val oldScale = scale
+        val (clampedScale, newOffset) = zoomMangaOffset(
+            oldOffset = offset,
+            oldScale = oldScale,
+            newScale = newScale,
+            centroid = centroid,
+            viewport = viewport,
+            content = contentSize,
+            pan = pan,
+        )
+        scale = clampedScale
+        offset = newOffset
+        notifyZoom(oldScale, clampedScale)
+    }
+
+    fun applyPan(pan: Offset) {
+        offset = clampMangaPan(offset + pan, viewport, contentSize, scale)
+    }
+
+    fun toggleDoubleTap(tap: Offset) {
+        val newScale = if (scale > 1.2f) 1f else 2.4f
+        applyZoom(newScale, tap)
+    }
+
+    LaunchedEffect(isActive) {
+        if (!isActive && scale > 1.001f) {
+            val oldScale = scale
+            scale = 1f
+            offset = Offset.Zero
+            notifyZoom(oldScale, 1f)
+        }
+    }
+
+    LaunchedEffect(contentSize, viewportSize) {
+        if (scale > 1.001f) {
+            offset = clampMangaPan(offset, viewport, contentSize, scale)
+        }
+    }
+
+    DisposableEffect(resetKey) {
+        onDispose {
+            if (scale > 1.001f) currentOnZoomChanged?.invoke(false)
+        }
+    }
 
     Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .pointerInput(page.index) {
-                detectTransformGestures { _, pan, zoom, _ ->
-                    val nextScale = (scale * zoom).coerceIn(1f, 4f)
-                    scale = nextScale
-                    offset = if (nextScale > 1f) {
-                        Offset(
-                            x = (offset.x + pan.x).coerceIn(-600f, 600f),
-                            y = (offset.y + pan.y).coerceIn(-900f, 900f),
-                        )
-                    } else {
-                        Offset.Zero
+        modifier = modifier
+            .clipToBounds()
+            .onSizeChanged { viewportSize = it }
+            .pointerInput(resetKey, contentSize, viewportSize) {
+                awaitEachGesture {
+                    awaitFirstDown(requireUnconsumed = false)
+                    var hadMultiplePointers = false
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val pressed = event.changes.count { it.pressed }
+                        if (pressed == 0) break
+
+                        if (pressed >= 2) {
+                            hadMultiplePointers = true
+                            val zoom = event.calculateZoom()
+                            val pan = event.calculatePan()
+                            val centroid = event.calculateCentroid(useCurrent = false)
+                            if (zoom != 1f || pan != Offset.Zero) {
+                                applyZoom(scale * zoom, centroid, pan)
+                                event.changes.forEach { change ->
+                                    if (change.positionChanged()) change.consume()
+                                }
+                            }
+                        } else if (hadMultiplePointers || scale > 1.001f) {
+                            // One-finger panning only while zoomed (or right after a pinch),
+                            // so ordinary single-finger drags still scroll the reader.
+                            val change = event.changes.firstOrNull { it.pressed } ?: break
+                            val pan = change.positionChange()
+                            if (pan != Offset.Zero) {
+                                applyPan(pan)
+                                change.consume()
+                            }
+                        }
                     }
                 }
             }
-            .pointerInput(page.index) {
+            .pointerInput(resetKey, contentSize, viewportSize) {
                 detectTapGestures(
-                    onDoubleTap = {
-                        if (scale > 1.2f) {
-                            scale = 1f
-                            offset = Offset.Zero
-                        } else {
-                            scale = 2.4f
-                        }
-                    },
-                    onTap = { tapOffset ->
-                        val w = size.width.toFloat().coerceAtLeast(1f)
-                        val ratio = tapOffset.x / w
+                    onDoubleTap = { tap -> toggleDoubleTap(tap) },
+                    onTap = { tap ->
+                        val width = size.width.toFloat().coerceAtLeast(1f)
+                        val ratio = tap.x / width
                         when {
-                            ratio < 0.30f -> onTapLeft()
-                            ratio > 0.70f -> onTapRight()
-                            else -> onTapCenter()
+                            ratio < 0.30f && currentOnTapLeft != null -> currentOnTapLeft?.invoke()
+                            ratio > 0.70f && currentOnTapRight != null -> currentOnTapRight?.invoke()
+                            else -> currentOnTapCenter?.invoke()
                         }
                     },
                 )
@@ -905,9 +1150,9 @@ private fun ZoomableMangaPage(
     ) {
         MangaPageImage(
             page = page,
-            contentScale = ContentScale.Fit,
-            modifier = Modifier
-                .fillMaxSize()
+            contentScale = if (fillWidth) ContentScale.FillWidth else ContentScale.Fit,
+            onImageSize = { imageSize = it },
+            modifier = (if (fillWidth) Modifier.fillMaxWidth() else Modifier.fillMaxSize())
                 .graphicsLayer(
                     scaleX = scale,
                     scaleY = scale,
@@ -919,10 +1164,47 @@ private fun ZoomableMangaPage(
 }
 
 @Composable
+private fun StripZoomedPage(
+    page: MangaPage,
+    scale: Float,
+    viewportWidth: Dp,
+) {
+    var imageSize by remember(page.index, page.imageUrl) { mutableStateOf(Size.Zero) }
+    val aspect = if (imageSize.width > 0f && imageSize.height > 0f) {
+        imageSize.height / imageSize.width
+    } else {
+        0f
+    }
+    val pageHeight = if (aspect > 0f) viewportWidth * aspect else 360.dp
+
+    Box(
+        modifier = Modifier
+            .requiredWidth(viewportWidth * scale)
+            .height(pageHeight * scale)
+            .clipToBounds(),
+        contentAlignment = Alignment.TopStart,
+    ) {
+        MangaPageImage(
+            page = page,
+            contentScale = ContentScale.FillWidth,
+            onImageSize = { imageSize = it },
+            modifier = Modifier
+                .width(viewportWidth)
+                .graphicsLayer(
+                    scaleX = scale,
+                    scaleY = scale,
+                    transformOrigin = TransformOrigin(0f, 0f),
+                ),
+        )
+    }
+}
+
+@Composable
 private fun MangaPageImage(
     page: MangaPage,
     contentScale: ContentScale,
     modifier: Modifier = Modifier,
+    onImageSize: ((Size) -> Unit)? = null,
 ) {
     val model: Any = remember(page.localPath, page.imageUrl) {
         page.localPath?.let { File(it) } ?: page.imageUrl
@@ -932,6 +1214,12 @@ private fun MangaPageImage(
         contentDescription = "第 ${page.index + 1} 页",
         contentScale = contentScale,
         modifier = modifier,
+        onSuccess = { state ->
+            val intrinsic = state.painter.intrinsicSize
+            if (intrinsic.width > 0f && intrinsic.height > 0f) {
+                onImageSize?.invoke(intrinsic)
+            }
+        },
         loading = {
             Box(
                 modifier = Modifier
