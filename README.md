@@ -67,6 +67,19 @@ app/src/main/java/com/purecopy/reader/
 ```
 编译产物位于：`app/build/outputs/apk/debug/app-debug.apk`
 
+## Windows 桌面版
+
+`desktop/` 提供独立的 Windows 桌面端，使用 Kotlin + Compose Multiplatform；Android 版仍按上面的 Android 命令构建。
+
+环境要求：Windows x64、JDK 17 或更高版本。
+
+```bat
+cd desktop
+gradlew.bat createDistributable
+```
+
+可运行目录生成在 `desktop/build/compose/binaries/main/app/CopyCopy/`，其中 `CopyCopy.exe` 与随附运行时需要一起保留。更多桌面端功能和构建说明见 [`desktop/README.md`](desktop/README.md)。
+
 ---
 
 ## 免责声明

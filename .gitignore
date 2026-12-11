@@ -37,3 +37,14 @@ Thumbs.db
 captures/
 .cxx/
 .externalNativeBuild/
+
+# Local build caches and downloaded runtimes
+/.gradle-home/
+/.jdk/
+/.skiko/
+/desktop/.kotlin/
+/desktop/dist/
+
+# Local logs and JVM crash reports
+*.log
+hs_err_pid*.log
