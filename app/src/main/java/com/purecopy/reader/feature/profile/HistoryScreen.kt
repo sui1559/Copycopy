@@ -1,0 +1,435 @@
+package com.purecopy.reader.feature.profile
+
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.DeleteSweep
+import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.ListItem
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import coil3.compose.AsyncImage
+import com.purecopy.reader.core.database.HistoryWithTime
+import com.purecopy.reader.core.datastore.AppPreferencesRepository
+import com.purecopy.reader.core.text.ChineseConverter
+import com.purecopy.reader.core.time.TimeFormat
+import com.purecopy.reader.core.ui.LocalAppSnackbar
+import com.purecopy.reader.core.ui.components.EmptyStateView
+import com.purecopy.reader.data.repository.LibraryRepository
+import com.purecopy.reader.domain.model.ContentType
+import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+import javax.inject.Inject
+
+enum class HistoryFilter(val label: String) {
+    ALL("全部"),
+    MANGA("漫画"),
+    NOVEL("轻小说"),
+}
+
+/**
+ * 阅读历史二级页。
+ *
+ * 时间指标（首次 / 上次 / 累计）来自 `reading_sessions` 的聚合，
+ * 与「阅读统计」页共用同一份数据，不做第二套计数。
+ */
+@HiltViewModel
+class HistoryViewModel @Inject constructor(
+    private val libraryRepository: LibraryRepository,
+    prefs: AppPreferencesRepository,
+) : ViewModel() {
+
+    private val filter = MutableStateFlow(HistoryFilter.ALL)
+    private val query = MutableStateFlow("")
+    private val selected = MutableStateFlow<Set<String>>(emptySet())
+
+    private val allHistory: StateFlow<List<HistoryWithTime>> =
+        libraryRepository.observeHistoryWithTime()
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val items: StateFlow<List<HistoryWithTime>> =
+        combine(allHistory, filter, query) { list, f, q ->
+            val typeFiltered = when (f) {
+                HistoryFilter.ALL -> list
+                HistoryFilter.MANGA -> list.filter { it.contentType == ContentType.MANGA.name }
+                HistoryFilter.NOVEL -> list.filter { it.contentType == ContentType.NOVEL.name }
+            }
+            val keyword = q.trim()
+            if (keyword.isEmpty()) {
+                typeFiltered
+            } else {
+                typeFiltered.filter {
+                    it.title.contains(keyword, ignoreCase = true) ||
+                        it.chapterName.contains(keyword, ignoreCase = true)
+                }
+            }
+        }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val totalCount: StateFlow<Int> = allHistory
+        .map { it.size }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), 0)
+
+    val currentFilter: StateFlow<HistoryFilter> = filter.asStateFlow()
+    val currentQuery: StateFlow<String> = query.asStateFlow()
+    val selectedKeys: StateFlow<Set<String>> = selected.asStateFlow()
+
+    /** 历史里存的是入库时的原文，展示时按当前开关转换，旧记录也能跟着变 */
+    val convertT2S: StateFlow<Boolean> = prefs.settings
+        .map { it.convertTraditionalToSimplified }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), true)
+
+    private val _message = MutableStateFlow<String?>(null)
+    val message: StateFlow<String?> = _message.asStateFlow()
+
+    fun setFilter(value: HistoryFilter) {
+        filter.value = value
+    }
+
+    fun setQuery(value: String) {
+        query.value = value
+    }
+
+    fun toggleSelection(key: String) {
+        selected.value = selected.value.let { if (key in it) it - key else it + key }
+    }
+
+    fun selectAll(keys: Set<String>) {
+        selected.value = if (selected.value.containsAll(keys)) emptySet() else keys
+    }
+
+    fun clearSelection() {
+        selected.value = emptySet()
+    }
+
+    fun deleteItems(items: List<HistoryWithTime>) {
+        if (items.isEmpty()) return
+        viewModelScope.launch {
+            items.forEach { item ->
+                val type = runCatching { ContentType.valueOf(item.contentType) }.getOrNull() ?: return@forEach
+                libraryRepository.deleteHistory(type, item.pathWord)
+            }
+            selected.value = emptySet()
+            _message.value = "已删除 ${items.size} 条阅读记录"
+        }
+    }
+
+    fun clearHistory() {
+        viewModelScope.launch {
+            libraryRepository.clearHistory()
+            selected.value = emptySet()
+            _message.value = "阅读历史已清空"
+        }
+    }
+
+    fun consumeMessage() {
+        _message.value = null
+    }
+}
+
+fun historyKey(item: HistoryWithTime) = "${item.contentType}:${item.pathWord}"
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
+@Composable
+fun HistoryScreen(
+    onBack: () -> Unit,
+    onOpenDetail: (ContentType, String) -> Unit,
+    viewModel: HistoryViewModel = hiltViewModel(),
+) {
+    val items by viewModel.items.collectAsState()
+    val totalCount by viewModel.totalCount.collectAsState()
+    val filter by viewModel.currentFilter.collectAsState()
+    val query by viewModel.currentQuery.collectAsState()
+    val selectedKeys by viewModel.selectedKeys.collectAsState()
+    val convertT2S by viewModel.convertT2S.collectAsState()
+    val message by viewModel.message.collectAsState()
+    val snackbar = LocalAppSnackbar.current
+
+    var showClearConfirm by remember { mutableStateOf(false) }
+    var showDeleteConfirm by remember { mutableStateOf(false) }
+    var showSearch by remember { mutableStateOf(false) }
+
+    val selecting = selectedKeys.isNotEmpty()
+    val selectedItems = items.filter { historyKey(it) in selectedKeys }
+
+    LaunchedEffect(items) {
+        val alive = items.map { historyKey(it) }.toSet()
+        if (selectedKeys.isNotEmpty() && selectedKeys.intersect(alive).isEmpty()) {
+            viewModel.clearSelection()
+        }
+    }
+
+    LaunchedEffect(message) {
+        message?.let {
+            snackbar.show(it)
+            viewModel.consumeMessage()
+        }
+    }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                navigationIcon = {
+                    IconButton(onClick = { if (selecting) viewModel.clearSelection() else onBack() }) {
+                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "返回")
+                    }
+                },
+                title = {
+                    Text(
+                        if (selecting) "已选 ${selectedKeys.size} 条"
+                        else "阅读历史（$totalCount）",
+                    )
+                },
+                actions = {
+                    when {
+                        selecting -> {
+                            TextButton(onClick = { viewModel.selectAll(items.map { historyKey(it) }.toSet()) }) {
+                                Text("全选")
+                            }
+                            IconButton(onClick = { showDeleteConfirm = true }) {
+                                Icon(Icons.Rounded.DeleteSweep, contentDescription = "删除所选")
+                            }
+                        }
+                        else -> {
+                            IconButton(onClick = { showSearch = !showSearch }) {
+                                Icon(Icons.Rounded.Search, contentDescription = "搜索阅读历史")
+                            }
+                            if (totalCount > 0) {
+                                IconButton(onClick = { showClearConfirm = true }) {
+                                    Icon(Icons.Rounded.DeleteSweep, contentDescription = "清空阅读历史")
+                                }
+                            }
+                        }
+                    }
+                },
+            )
+        },
+    ) { innerPadding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding),
+        ) {
+            if (showSearch) {
+                OutlinedTextField(
+                    value = query,
+                    onValueChange = viewModel::setQuery,
+                    placeholder = { Text("搜索书名或章节名") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 6.dp),
+                )
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                HistoryFilter.entries.forEach { option ->
+                    FilterChip(
+                        selected = filter == option,
+                        onClick = { viewModel.setFilter(option) },
+                        label = { Text(option.label) },
+                    )
+                }
+            }
+
+            Box(modifier = Modifier.fillMaxSize()) {
+                when {
+                    totalCount == 0 -> EmptyStateView(
+                        title = "还没有阅读记录",
+                        subtitle = "打开任意作品读上几分钟，这里会自动记录进度与时长",
+                    )
+                    items.isEmpty() -> EmptyStateView(
+                        title = "没有匹配的记录",
+                        subtitle = "换个筛选条件或关键词试试",
+                    )
+                    else -> LazyColumn(contentPadding = PaddingValues(vertical = 4.dp)) {
+                        items(items, key = { historyKey(it) }) { item ->
+                            HistoryRow(
+                                item = item,
+                                convertT2S = convertT2S,
+                                selecting = selecting,
+                                checked = historyKey(item) in selectedKeys,
+                                onClick = {
+                                    if (selecting) {
+                                        viewModel.toggleSelection(historyKey(item))
+                                    } else {
+                                        val type = runCatching { ContentType.valueOf(item.contentType) }
+                                            .getOrDefault(ContentType.MANGA)
+                                        onOpenDetail(type, item.pathWord)
+                                    }
+                                },
+                                onLongClick = { viewModel.toggleSelection(historyKey(item)) },
+                            )
+                        }
+                        item { Spacer(Modifier.height(24.dp)) }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showDeleteConfirm) {
+        AlertDialog(
+            onDismissRequest = { showDeleteConfirm = false },
+            icon = { Icon(Icons.Rounded.History, contentDescription = null) },
+            title = { Text("删除选中的 ${selectedItems.size} 条记录？") },
+            text = { Text("只删除阅读历史，书架、已下载内容、阅读时长统计都不受影响。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    showDeleteConfirm = false
+                    viewModel.deleteItems(selectedItems)
+                }) {
+                    Text("删除", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeleteConfirm = false }) { Text("取消") }
+            },
+        )
+    }
+
+    if (showClearConfirm) {
+        AlertDialog(
+            onDismissRequest = { showClearConfirm = false },
+            icon = { Icon(Icons.Rounded.History, contentDescription = null) },
+            title = { Text("清空全部阅读历史？") },
+            text = {
+                Text(
+                    "将删除 $totalCount 条阅读记录。书架收藏、已下载内容与阅读统计不受影响，" +
+                        "但历史里的「读至第几话」会一并清掉。该操作无法撤销。",
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    showClearConfirm = false
+                    viewModel.clearHistory()
+                }) {
+                    Text("确认清空", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearConfirm = false }) { Text("取消") }
+            },
+        )
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun HistoryRow(
+    item: HistoryWithTime,
+    convertT2S: Boolean,
+    selecting: Boolean,
+    checked: Boolean,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit,
+) {
+    val type = runCatching { ContentType.valueOf(item.contentType) }.getOrDefault(ContentType.MANGA)
+    val title = ChineseConverter.toSimplified(item.title, convertT2S)
+    val chapterName = ChineseConverter.toSimplified(item.chapterName, convertT2S)
+
+    ListItem(
+        leadingContent = {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (selecting) {
+                    Checkbox(checked = checked, onCheckedChange = { onClick() })
+                }
+                AsyncImage(
+                    model = item.cover,
+                    contentDescription = title,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .size(width = 44.dp, height = 60.dp)
+                        .clip(RoundedCornerShape(6.dp)),
+                )
+            }
+        },
+        headlineContent = { Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+        supportingContent = {
+            Column {
+                Text(
+                    "${if (type == ContentType.MANGA) "漫画" else "轻小说"} · 读至 $chapterName",
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    "首次 ${TimeFormat.dateAuto(item.firstReadAt)}" +
+                        " · 上次 ${TimeFormat.dateAuto(item.lastReadAt)}" +
+                        " · 累计 ${TimeFormat.duration(item.totalReadMillis)}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        },
+        trailingContent = if (selecting && checked) {
+            {
+                Icon(
+                    Icons.Rounded.CheckCircle,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+        } else null,
+        modifier = Modifier.combinedClickable(onClick = onClick, onLongClick = onLongClick),
+    )
+}

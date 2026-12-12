@@ -20,6 +20,8 @@ import androidx.compose.material.icons.rounded.Backup
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.Insights
+import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Hub
 import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.rounded.Sync
@@ -46,6 +48,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.ui.res.stringResource
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -61,7 +64,10 @@ import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import coil3.compose.AsyncImage
+import com.purecopy.reader.BuildConfig
+import com.purecopy.reader.core.cache.DetailCache
 import com.purecopy.reader.core.database.ReadingHistoryEntity
+import com.purecopy.reader.core.ui.LocalAppSnackbar
 import com.purecopy.reader.core.datastore.AppPreferencesRepository
 import com.purecopy.reader.core.datastore.AppSettings
 import com.purecopy.reader.core.datastore.ThemeMode
@@ -77,6 +83,8 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import javax.inject.Inject
+import com.purecopy.reader.R
+import com.purecopy.reader.core.AppEvents
 
 data class ProfileUiState(
     val isLoggingIn: Boolean = false,
@@ -88,6 +96,7 @@ class ProfileViewModel @Inject constructor(
     private val prefs: AppPreferencesRepository,
     private val source: ContentSource,
     private val libraryRepository: LibraryRepository,
+    private val detailCache: DetailCache,
 ) : ViewModel() {
 
     val settings: StateFlow<AppSettings> = prefs.settings
@@ -95,6 +104,8 @@ class ProfileViewModel @Inject constructor(
 
     val history: StateFlow<List<ReadingHistoryEntity>> = libraryRepository.observeHistory(null)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val cacheStats: StateFlow<DetailCache.CacheStats> = detailCache.stats
 
     private val _uiState = MutableStateFlow(ProfileUiState())
     val uiState: StateFlow<ProfileUiState> = _uiState.asStateFlow()
@@ -159,8 +170,20 @@ class ProfileViewModel @Inject constructor(
         viewModelScope.launch { prefs.updateTheme(mode, dynamicColor) }
     }
 
+    fun setLargeScreenMode(enabled: Boolean) {
+        viewModelScope.launch { prefs.updateLargeScreenMode(enabled) }
+    }
+
+    fun setEinkMode(enabled: Boolean) {
+        viewModelScope.launch { prefs.updateEinkMode(enabled) }
+    }
+
     fun setT2S(global: Boolean, novel: Boolean) {
-        viewModelScope.launch { prefs.updateT2S(global, novel) }
+        viewModelScope.launch {
+            prefs.updateT2S(global, novel)
+            // 通知各列表重新取数，否则已加载的内容不会跟着变
+            AppEvents.bumpT2s()
+        }
     }
 
     fun consumeMessage() = _uiState.update { it.copy(message = null) }
@@ -172,25 +195,37 @@ fun ProfileScreen(
     onOpenDownloads: () -> Unit,
     onOpenNetworkToolbox: () -> Unit,
     onOpenBackup: () -> Unit,
+    onOpenHistory: () -> Unit,
+    onOpenStats: () -> Unit,
+    onOpenCacheSettings: () -> Unit,
     onOpenDetail: (ContentType, String) -> Unit,
     viewModel: ProfileViewModel = hiltViewModel(),
 ) {
     val settings by viewModel.settings.collectAsState()
     val history by viewModel.history.collectAsState()
     val uiState by viewModel.uiState.collectAsState()
-    val snackbar = remember { SnackbarHostState() }
+    // 全局横幅（根 Scaffold 持有），切页面不中断倒计时
+    val snackbar = LocalAppSnackbar.current
+    val cacheStats by viewModel.cacheStats.collectAsState()
     var showLoginDialog by remember { mutableStateOf(false) }
+    var versionTapped by remember { mutableStateOf(false) }
 
     LaunchedEffect(uiState.message) {
         uiState.message?.let {
-            snackbar.showSnackbar(it)
+            snackbar.show(it)
             viewModel.consumeMessage()
         }
     }
 
+    LaunchedEffect(versionTapped) {
+        if (versionTapped) {
+            snackbar.show("当前已是最新版本（自动检查更新将在后续版本开放）")
+            versionTapped = false
+        }
+    }
+
     Scaffold(
-        snackbarHost = { SnackbarHost(snackbar) },
-        topBar = { TopAppBar(title = { Text("我的 · CopyCopy") }) },
+        topBar = { TopAppBar(title = { Text("我的 · ${stringResource(R.string.app_name)}") }) },
     ) { innerPadding ->
         LazyColumn(
             modifier = Modifier
@@ -269,6 +304,26 @@ fun ProfileScreen(
                     leadingContent = { Icon(Icons.Rounded.Backup, contentDescription = null) },
                     modifier = Modifier.clickable(onClick = onOpenBackup),
                 )
+                ListItem(
+                    headlineContent = { Text("阅读历史") },
+                    supportingContent = { Text("共 ${history.size} 条 · 清空等操作在二级页完成") },
+                    leadingContent = { Icon(Icons.Rounded.History, contentDescription = null) },
+                    modifier = Modifier.clickable(onClick = onOpenHistory),
+                )
+                ListItem(
+                    headlineContent = { Text("阅读统计") },
+                    supportingContent = { Text("漫画/小说分开计时 · 累计时长 · 阅读热力图") },
+                    leadingContent = { Icon(Icons.Rounded.Insights, contentDescription = null) },
+                    modifier = Modifier.clickable(onClick = onOpenStats),
+                )
+                ListItem(
+                    headlineContent = { Text("详情缓存") },
+                    supportingContent = {
+                        Text("已缓存 ${cacheStats.count} / ${cacheStats.limit} 部 · 可调上限与一键清除")
+                    },
+                    leadingContent = { Icon(Icons.Rounded.Memory, contentDescription = null) },
+                    modifier = Modifier.clickable(onClick = onOpenCacheSettings),
+                )
                 HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
             }
 
@@ -306,6 +361,42 @@ fun ProfileScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("大屏模式")
+                            Text(
+                                "平板布局，并锁定当前方向（禁用自动旋转）",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Switch(
+                            checked = settings.largeScreenMode,
+                            onCheckedChange = viewModel::setLargeScreenMode,
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("墨水屏模式")
+                            Text(
+                                "去动画与横幅、黑白高对比、一级界面按钮整页翻页（墨水屏专用包默认开启）",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Switch(
+                            checked = settings.einkMode,
+                            onCheckedChange = viewModel::setEinkMode,
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
                         Text("全局繁转简（书名 / 简介 / 目录）")
                         Switch(
                             checked = settings.convertTraditionalToSimplified,
@@ -327,54 +418,27 @@ fun ProfileScreen(
                 HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
             }
 
-            // Recent history header
-            item(key = "history_header") {
-                Row(
+            // 版本号：只做展示与点击反馈，检查更新留给后续版本
+            item(key = "version") {
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                        .clickable { versionTapped = true }
+                        .padding(vertical = 18.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Rounded.History, contentDescription = null, modifier = Modifier.size(20.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("最近阅读历史（${history.size}）", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
-                    }
-                    if (history.isNotEmpty()) {
-                        TextButton(onClick = viewModel::clearHistory) {
-                            Icon(Icons.Rounded.DeleteSweep, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Text("清空")
-                        }
-                    }
+                    Text(
+                        text = "CopycopyModa v${BuildConfig.VERSION_NAME}（${BuildConfig.VERSION_CODE}）",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Medium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        text = "点击检查更新",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
                 }
-            }
-
-            items(history.take(20), key = { "${it.contentType}_${it.pathWord}" }) { item ->
-                val type = runCatching { ContentType.valueOf(item.contentType) }.getOrDefault(ContentType.MANGA)
-                ListItem(
-                    leadingContent = {
-                        AsyncImage(
-                            model = item.cover,
-                            contentDescription = item.title,
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier
-                                .size(width = 44.dp, height = 60.dp)
-                                .clip(RoundedCornerShape(6.dp)),
-                        )
-                    },
-                    headlineContent = {
-                        Text(item.title, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    },
-                    supportingContent = {
-                        Text(
-                            "${if (type == ContentType.MANGA) "漫画" else "轻小说"} · 读至 ${item.chapterName}",
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    },
-                    modifier = Modifier.clickable { onOpenDetail(type, item.pathWord) },
-                )
             }
 
             item { Spacer(Modifier.height(24.dp)) }

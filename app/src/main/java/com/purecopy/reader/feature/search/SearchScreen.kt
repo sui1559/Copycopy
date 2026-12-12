@@ -22,7 +22,9 @@ import androidx.compose.material.icons.rounded.Clear
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
@@ -57,6 +59,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import javax.inject.Inject
+import kotlinx.coroutines.Job
+import com.purecopy.reader.domain.model.PagedResult
 
 data class SearchUiState(
     val contentType: ContentType = ContentType.MANGA,
@@ -67,6 +71,8 @@ data class SearchUiState(
     val isLoadingMore: Boolean = false,
     val hasMore: Boolean = false,
     val error: String? = null,
+    /** 精准：只保留「标题或作者与关键词完全一致」的结果；模糊：书源原样返回 */
+    val exactMatch: Boolean = false,
 )
 
 @HiltViewModel
@@ -76,6 +82,12 @@ class SearchViewModel @Inject constructor(
 
     private val _uiState = MutableStateFlow(SearchUiState())
     val uiState: StateFlow<SearchUiState> = _uiState.asStateFlow()
+
+    /** 正在进行的搜索：新搜索会取消上一次，避免旧结果回来覆盖新结果。 */
+    private var searchJob: Job? = null
+
+    /** 首页结果缓存：重复搜同一个词时先出结果，再决定是否需要回源。 */
+    private val firstPageCache = mutableMapOf<String, PagedResult<WorkSummary>>()
 
     fun initType(type: ContentType) {
         if (!_uiState.value.hasSearched && _uiState.value.query.isEmpty()) {
@@ -93,6 +105,31 @@ class SearchViewModel @Inject constructor(
         if (_uiState.value.query.isNotBlank()) submitSearch()
     }
 
+    /** 从详情页作者名跳进来时，直接把关键词填好并搜索 */
+    fun seedQuery(q: String) {
+        val keyword = q.trim()
+        if (keyword.isEmpty()) return
+        if (_uiState.value.query == keyword && _uiState.value.hasSearched) return
+        _uiState.update { it.copy(query = keyword) }
+        submitSearch()
+    }
+
+    fun setExactMatch(enabled: Boolean) {
+        if (_uiState.value.exactMatch == enabled) return
+        _uiState.update { it.copy(exactMatch = enabled, items = emptyList(), hasMore = false) }
+        if (_uiState.value.hasSearched && _uiState.value.query.isNotBlank()) submitSearch()
+    }
+
+    private fun normalizeForSearch(raw: String): String =
+        raw.lowercase().replace(" ", "").replace("　", "").trim()
+
+    private fun matchesExact(item: WorkSummary, keyword: String): Boolean {
+        val needle = normalizeForSearch(keyword)
+        if (needle.isEmpty()) return true
+        if (normalizeForSearch(item.title) == needle) return true
+        return item.authors.any { normalizeForSearch(it) == needle }
+    }
+
     fun submitSearch() {
         val q = _uiState.value.query.trim()
         if (q.isEmpty()) return
@@ -108,7 +145,16 @@ class SearchViewModel @Inject constructor(
     private fun load(reset: Boolean) {
         val s = _uiState.value
         val offset = if (reset) 0 else s.items.size
-        viewModelScope.launch {
+        val cacheKey = "${s.contentType.name}:${s.query.trim()}"
+        if (reset) {
+            searchJob?.cancel()
+            firstPageCache[cacheKey]?.let { cached ->
+                _uiState.update {
+                    it.copy(items = cached.items, hasMore = cached.hasMore, hasSearched = true)
+                }
+            }
+        }
+        searchJob = viewModelScope.launch {
             _uiState.update {
                 it.copy(
                     hasSearched = true,
@@ -118,8 +164,23 @@ class SearchViewModel @Inject constructor(
                 )
             }
             runCatching {
-                source.search(s.contentType, s.query.trim(), offset = offset, limit = 20)
-            }.onSuccess { paged ->
+                // 精准模式多要一些，尽可能在一页里凑出全等匹配
+                source.search(
+                    s.contentType,
+                    s.query.trim(),
+                    offset = offset,
+                    limit = if (s.exactMatch) 40 else 20,
+                )
+            }.onSuccess { pagedRaw ->
+                val paged = if (s.exactMatch) {
+                    pagedRaw.copy(items = pagedRaw.items.filter { matchesExact(it, s.query) })
+                } else {
+                    pagedRaw
+                }
+                if (reset) {
+                    if (firstPageCache.size >= 20) firstPageCache.clear()
+                    firstPageCache[cacheKey] = paged
+                }
                 _uiState.update { cur ->
                     val merged = if (reset) paged.items else (cur.items + paged.items).distinctBy { it.pathWord }
                     cur.copy(
@@ -149,14 +210,16 @@ fun SearchScreen(
     initialType: ContentType,
     onBack: () -> Unit,
     onOpenDetail: (ContentType, String) -> Unit,
+    initialKeyword: String = "",
     viewModel: SearchViewModel = hiltViewModel(),
 ) {
     val state by viewModel.uiState.collectAsState()
     val keyboard = LocalSoftwareKeyboardController.current
     val gridState = rememberLazyGridState()
 
-    LaunchedEffect(initialType) {
+    LaunchedEffect(initialType, initialKeyword) {
         viewModel.initType(initialType)
+        if (initialKeyword.isNotBlank()) viewModel.seedQuery(initialKeyword)
     }
 
     val shouldLoadMore by remember {
@@ -228,6 +291,29 @@ fun SearchScreen(
                 ) {
                     Icon(Icons.Rounded.Search, contentDescription = "开始搜索")
                 }
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                FilterChip(
+                    selected = state.exactMatch,
+                    onClick = { viewModel.setExactMatch(!state.exactMatch) },
+                    label = { Text("精准匹配") },
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = if (state.exactMatch) {
+                        "仅保留标题或作者与关键词完全一致的作品"
+                    } else {
+                        "书源模糊匹配（推荐）"
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
 
             when {

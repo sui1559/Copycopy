@@ -77,11 +77,16 @@ data class AppSettings(
     val allowInsecureTls: Boolean = false,
     val enableSmartDoh: Boolean = false,
     val deviceId: String = "",
+    // 导出默认目录（以开关方式启用，可随时清除）
+    val exportUseDefaultDir: Boolean = false,
+    val exportDefaultDirUri: String = "",
     // Manga reader
     val mangaReadMode: MangaReadMode = MangaReadMode.WEBTOON,
     val mangaVolumeKeyTurn: Boolean = true,
     val mangaKeepScreenOn: Boolean = true,
     val mangaShowStatusBar: Boolean = true,
+    /** 左右翻页时一次显示两页（宽屏生效） */
+    val mangaDoublePage: Boolean = false,
     // Novel reader
     val novelPageMode: NovelPageMode = NovelPageMode.SLIDE,
     val novelTheme: NovelThemePreset = NovelThemePreset.PARCHMENT,
@@ -92,6 +97,19 @@ data class AppSettings(
     val novelUseSerifFont: Boolean = false,
     val novelCustomFontPath: String = "",
     val novelVolumeKeyTurn: Boolean = true,
+    // Bookshelf
+    val bookshelfSort: String = "TIME",
+    val bookshelfOnlyUpdate: Boolean = false,
+    val bookshelfSortAsc: Boolean = false,
+    /** 大屏模式：平板布局 + 锁定当前方向（禁用自动旋转） */
+    val largeScreenMode: Boolean = false,
+    /**
+     * 墨水屏模式：去动画 / 去涟漪 / 去横幅 / 一级界面按钮整页翻页 / 黑白灰高对比。
+     * 墨水屏专用包里默认打开（BuildConfig.EINK_VARIANT），普通包可在设置里手动开关。
+     */
+    val einkMode: Boolean = com.purecopy.reader.BuildConfig.EINK_VARIANT,
+    /** 详情页缓存池上限（部），漫画与轻小说共池 */
+    val detailCacheLimit: Int = 12,
     // Account (optional)
     val copyToken: String = "",
     val copyUsername: String = "",
@@ -101,7 +119,7 @@ data class AppSettings(
     val webDavUrl: String = "",
     val webDavUsername: String = "",
     val webDavPassword: String = "",
-    val webDavRemoteDir: String = "PureCopy",
+    val webDavRemoteDir: String = "CopycopyModa",
 ) {
     val isLoggedIn: Boolean get() = copyToken.isNotBlank()
 }
@@ -133,6 +151,9 @@ class AppPreferencesRepository @Inject constructor(
         val MANGA_VOL_KEY = booleanPreferencesKey("manga_vol_key")
         val MANGA_SCREEN_ON = booleanPreferencesKey("manga_screen_on")
         val MANGA_STATUS_BAR = booleanPreferencesKey("manga_status_bar")
+        val MANGA_DOUBLE_PAGE = booleanPreferencesKey("manga_double_page")
+        val EXPORT_USE_DEFAULT_DIR = booleanPreferencesKey("export_use_default_dir")
+        val EXPORT_DEFAULT_DIR_URI = stringPreferencesKey("export_default_dir_uri")
 
         val NOVEL_PAGE_MODE = stringPreferencesKey("novel_page_mode")
         val NOVEL_THEME = stringPreferencesKey("novel_theme")
@@ -143,6 +164,13 @@ class AppPreferencesRepository @Inject constructor(
         val NOVEL_SERIF = booleanPreferencesKey("novel_serif")
         val NOVEL_CUSTOM_FONT = stringPreferencesKey("novel_custom_font")
         val NOVEL_VOL_KEY = booleanPreferencesKey("novel_vol_key")
+
+        val BOOKSHELF_SORT = stringPreferencesKey("bookshelf_sort")
+        val BOOKSHELF_ONLY_UPDATE = booleanPreferencesKey("bookshelf_only_update")
+        val BOOKSHELF_SORT_ASC = booleanPreferencesKey("bookshelf_sort_asc")
+        val LARGE_SCREEN_MODE = booleanPreferencesKey("large_screen_mode")
+        val EINK_MODE = booleanPreferencesKey("eink_mode")
+        val DETAIL_CACHE_LIMIT = intPreferencesKey("detail_cache_limit")
 
         val COPY_TOKEN = stringPreferencesKey("copy_token")
         val COPY_USERNAME = stringPreferencesKey("copy_username")
@@ -184,6 +212,9 @@ class AppPreferencesRepository @Inject constructor(
             mangaVolumeKeyTurn = p[Keys.MANGA_VOL_KEY] ?: true,
             mangaKeepScreenOn = p[Keys.MANGA_SCREEN_ON] ?: true,
             mangaShowStatusBar = p[Keys.MANGA_STATUS_BAR] ?: true,
+            mangaDoublePage = p[Keys.MANGA_DOUBLE_PAGE] ?: false,
+            exportUseDefaultDir = p[Keys.EXPORT_USE_DEFAULT_DIR] ?: false,
+            exportDefaultDirUri = p[Keys.EXPORT_DEFAULT_DIR_URI] ?: "",
             novelPageMode = p[Keys.NOVEL_PAGE_MODE]?.let { runCatching { NovelPageMode.valueOf(it) }.getOrNull() } ?: NovelPageMode.SLIDE,
             novelTheme = p[Keys.NOVEL_THEME]?.let { runCatching { NovelThemePreset.valueOf(it) }.getOrNull() } ?: NovelThemePreset.PARCHMENT,
             novelFontSizeSp = p[Keys.NOVEL_FONT_SIZE] ?: 18f,
@@ -193,6 +224,12 @@ class AppPreferencesRepository @Inject constructor(
             novelUseSerifFont = p[Keys.NOVEL_SERIF] ?: false,
             novelCustomFontPath = p[Keys.NOVEL_CUSTOM_FONT] ?: "",
             novelVolumeKeyTurn = p[Keys.NOVEL_VOL_KEY] ?: true,
+            bookshelfSort = p[Keys.BOOKSHELF_SORT] ?: "TIME",
+            bookshelfOnlyUpdate = p[Keys.BOOKSHELF_ONLY_UPDATE] ?: false,
+            bookshelfSortAsc = p[Keys.BOOKSHELF_SORT_ASC] ?: false,
+            largeScreenMode = p[Keys.LARGE_SCREEN_MODE] ?: false,
+            einkMode = p[Keys.EINK_MODE] ?: com.purecopy.reader.BuildConfig.EINK_VARIANT,
+            detailCacheLimit = p[Keys.DETAIL_CACHE_LIMIT] ?: 12,
             copyToken = p[Keys.COPY_TOKEN] ?: "",
             copyUsername = p[Keys.COPY_USERNAME] ?: "",
             copyNickname = p[Keys.COPY_NICKNAME] ?: "",
@@ -200,7 +237,7 @@ class AppPreferencesRepository @Inject constructor(
             webDavUrl = p[Keys.WEBDAV_URL] ?: "",
             webDavUsername = p[Keys.WEBDAV_USER] ?: "",
             webDavPassword = p[Keys.WEBDAV_PASS] ?: "",
-            webDavRemoteDir = p[Keys.WEBDAV_DIR]?.takeIf { it.isNotBlank() } ?: "PureCopy",
+            webDavRemoteDir = p[Keys.WEBDAV_DIR]?.takeIf { it.isNotBlank() } ?: "CopycopyModa",
         )
     }
 
@@ -268,12 +305,21 @@ class AppPreferencesRepository @Inject constructor(
         volumeKeyTurn: Boolean,
         keepScreenOn: Boolean,
         showStatusBar: Boolean,
+        doublePage: Boolean = false,
     ) {
         context.dataStore.edit {
             it[Keys.MANGA_MODE] = mode.name
             it[Keys.MANGA_VOL_KEY] = volumeKeyTurn
             it[Keys.MANGA_SCREEN_ON] = keepScreenOn
             it[Keys.MANGA_STATUS_BAR] = showStatusBar
+            it[Keys.MANGA_DOUBLE_PAGE] = doublePage
+        }
+    }
+
+    suspend fun updateExportDefaultDir(useDefault: Boolean, treeUri: String) {
+        context.dataStore.edit {
+            it[Keys.EXPORT_USE_DEFAULT_DIR] = useDefault
+            it[Keys.EXPORT_DEFAULT_DIR_URI] = treeUri
         }
     }
 
@@ -303,6 +349,27 @@ class AppPreferencesRepository @Inject constructor(
         }
     }
 
+    suspend fun updateLargeScreenMode(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.LARGE_SCREEN_MODE] = enabled }
+    }
+
+    suspend fun updateEinkMode(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.EINK_MODE] = enabled }
+    }
+
+    suspend fun updateDetailCacheLimit(limit: Int) {
+        context.dataStore.edit { it[Keys.DETAIL_CACHE_LIMIT] = limit.coerceIn(4, 40) }
+    }
+
+    suspend fun updateBookshelfSort(sort: String, onlyUpdate: Boolean, ascending: Boolean = false) {
+        context.dataStore.edit {
+            it[Keys.BOOKSHELF_SORT] = sort
+            it[Keys.BOOKSHELF_ONLY_UPDATE] = onlyUpdate
+            // 之前漏写了方向，导致「正序/逆序」一重启就回到默认
+            it[Keys.BOOKSHELF_SORT_ASC] = ascending
+        }
+    }
+
     suspend fun saveAccount(token: String, username: String, nickname: String, avatar: String) {
         context.dataStore.edit {
             it[Keys.COPY_TOKEN] = token
@@ -326,7 +393,7 @@ class AppPreferencesRepository @Inject constructor(
             it[Keys.WEBDAV_URL] = url.trim().trimEnd('/')
             it[Keys.WEBDAV_USER] = username.trim()
             it[Keys.WEBDAV_PASS] = password
-            it[Keys.WEBDAV_DIR] = remoteDir.trim().ifBlank { "PureCopy" }
+            it[Keys.WEBDAV_DIR] = remoteDir.trim().ifBlank { "CopycopyModa" }
         }
     }
 
@@ -340,6 +407,14 @@ class AppPreferencesRepository @Inject constructor(
         novelTheme: NovelThemePreset,
         novelFontSizeSp: Float,
         novelLineHeight: Float,
+        mangaVolumeKeyTurn: Boolean = true,
+        mangaKeepScreenOn: Boolean = true,
+        mangaShowStatusBar: Boolean = true,
+        mangaDoublePage: Boolean = false,
+        novelParagraphSpacingDp: Float = 12f,
+        novelHorizontalPaddingDp: Float = 20f,
+        novelUseSerifFont: Boolean = false,
+        novelVolumeKeyTurn: Boolean = true,
     ) {
         context.dataStore.edit {
             it[Keys.THEME_MODE] = themeMode.name
@@ -351,6 +426,15 @@ class AppPreferencesRepository @Inject constructor(
             it[Keys.NOVEL_THEME] = novelTheme.name
             it[Keys.NOVEL_FONT_SIZE] = novelFontSizeSp
             it[Keys.NOVEL_LINE_HEIGHT] = novelLineHeight
+            // 阅读器细节设置：均属应用内设置，随备份一并恢复
+            it[Keys.MANGA_VOL_KEY] = mangaVolumeKeyTurn
+            it[Keys.MANGA_SCREEN_ON] = mangaKeepScreenOn
+            it[Keys.MANGA_STATUS_BAR] = mangaShowStatusBar
+            it[Keys.MANGA_DOUBLE_PAGE] = mangaDoublePage
+            it[Keys.NOVEL_PARA_SPACING] = novelParagraphSpacingDp
+            it[Keys.NOVEL_H_PADDING] = novelHorizontalPaddingDp
+            it[Keys.NOVEL_SERIF] = novelUseSerifFont
+            it[Keys.NOVEL_VOL_KEY] = novelVolumeKeyTurn
         }
     }
 }

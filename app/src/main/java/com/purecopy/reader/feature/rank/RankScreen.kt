@@ -24,6 +24,8 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -48,6 +50,12 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import javax.inject.Inject
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Search
+import com.purecopy.reader.core.AppEvents
+import kotlinx.coroutines.flow.drop
 
 data class RankUiState(
     val contentType: ContentType = ContentType.MANGA,
@@ -67,6 +75,17 @@ class RankViewModel @Inject constructor(
 
     private val _uiState = MutableStateFlow(RankUiState())
     val uiState: StateFlow<RankUiState> = _uiState.asStateFlow()
+
+    init {
+
+        viewModelScope.launch {
+
+            AppEvents.t2sVersion.drop(1).collect { reload() }
+
+        }
+
+    }
+
 
     init {
         load(reset = true)
@@ -97,6 +116,11 @@ class RankViewModel @Inject constructor(
     }
 
     fun retry() = load(reset = _uiState.value.items.isEmpty())
+
+    /** 繁简等全局设置变化后重新取一次数据。 */
+    fun reload() {
+        load(reset = true)
+    }
 
     private fun load(reset: Boolean) {
         val s = _uiState.value
@@ -138,11 +162,14 @@ class RankViewModel @Inject constructor(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun RankScreen(
+    onOpenSearch: (ContentType) -> Unit,
     onOpenDetail: (ContentType, String) -> Unit,
     viewModel: RankViewModel = hiltViewModel(),
 ) {
     val state by viewModel.uiState.collectAsState()
     val gridState = rememberLazyGridState()
+    val einkMode = com.purecopy.reader.core.ui.LocalEinkMode.current
+    var einkPage by remember(state.contentType, state.dateType) { mutableIntStateOf(0) }
 
     val shouldLoadMore by remember {
         derivedStateOf {
@@ -164,6 +191,11 @@ fun RankScreen(
                         selected = state.contentType,
                         onSelect = viewModel::selectType,
                     )
+                },
+                actions = {
+                    IconButton(onClick = { onOpenSearch(state.contentType) }) {
+                        Icon(Icons.Rounded.Search, contentDescription = "网络搜索")
+                    }
                 },
             )
         },
@@ -201,6 +233,25 @@ fun RankScreen(
                     ErrorRetryView(message = state.error!!, onRetry = viewModel::retry)
                 }
                 state.items.isEmpty() -> EmptyStateView("暂无榜单数据")
+                einkMode -> {
+                    // 墨水屏：按钮整页翻，翻到最后一页时补拉下一批
+                    com.purecopy.reader.core.ui.EinkPagedGrid(
+                        itemCount = state.items.size,
+                        page = einkPage,
+                        onPageChange = { page -> einkPage = page },
+                        onLastPage = {
+                            if (state.hasMore && !state.isLoadingMore) viewModel.loadMore()
+                        },
+                        modifier = Modifier.fillMaxSize(),
+                    ) { index ->
+                        val work = state.items.getOrNull(index) ?: return@EinkPagedGrid
+                        WorkGridCard(
+                            work = work,
+                            badgeText = "#${index + 1}",
+                            onClick = { onOpenDetail(work.contentType, work.pathWord) },
+                        )
+                    }
+                }
                 else -> {
                     LazyVerticalGrid(
                         columns = GridCells.Adaptive(minSize = 94.dp),
