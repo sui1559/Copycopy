@@ -52,7 +52,15 @@ interface ContentSource {
         limit: Int = 20,
     ): PagedResult<WorkSummary>
 
-    suspend fun getWorkDetail(type: ContentType, pathWord: String): WorkDetail
+    /**
+     * @param forceRefresh 跳过书源内部 5 分钟的详情缓存，强制再打一次网络。
+     *        详情缓存里缺「最近更新」时用它：否则退出再进来还是同一份精简响应。
+     */
+    suspend fun getWorkDetail(
+        type: ContentType,
+        pathWord: String,
+        forceRefresh: Boolean = false,
+    ): WorkDetail
 
     suspend fun getChapters(
         type: ContentType,
@@ -65,9 +73,14 @@ interface ContentSource {
         chapterId: String,
     ): MangaChapterContent
 
+    /**
+     * @param rawBody true 时返回未经繁简转换的原文（下载落盘用，导出/阅读时再按开关转换）；
+     *         false 时按当前设置转换（在线阅读/预取用）。
+     */
     suspend fun getNovelChapterContent(
         pathWord: String,
         volumeId: String,
+        rawBody: Boolean = false,
     ): NovelChapterContent
 
     suspend fun login(

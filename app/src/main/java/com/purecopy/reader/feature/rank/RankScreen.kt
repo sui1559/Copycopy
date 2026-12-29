@@ -1,7 +1,9 @@
 package com.purecopy.reader.feature.rank
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -17,6 +19,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
@@ -24,7 +27,11 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
@@ -32,6 +39,7 @@ import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.purecopy.reader.core.ui.components.ContentTypeSegmentedBar
+import com.purecopy.reader.core.ui.components.PillFilterChip
 import com.purecopy.reader.core.ui.components.EmptyStateView
 import com.purecopy.reader.core.ui.components.ErrorRetryView
 import com.purecopy.reader.core.ui.components.LoadingBox
@@ -48,6 +56,12 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import javax.inject.Inject
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Search
+import com.purecopy.reader.core.AppEvents
+import kotlinx.coroutines.flow.drop
 
 data class RankUiState(
     val contentType: ContentType = ContentType.MANGA,
@@ -67,6 +81,17 @@ class RankViewModel @Inject constructor(
 
     private val _uiState = MutableStateFlow(RankUiState())
     val uiState: StateFlow<RankUiState> = _uiState.asStateFlow()
+
+    init {
+
+        viewModelScope.launch {
+
+            AppEvents.t2sVersion.drop(1).collect { reload() }
+
+        }
+
+    }
+
 
     init {
         load(reset = true)
@@ -97,6 +122,11 @@ class RankViewModel @Inject constructor(
     }
 
     fun retry() = load(reset = _uiState.value.items.isEmpty())
+
+    /** 繁简等全局设置变化后重新取一次数据。 */
+    fun reload() {
+        load(reset = true)
+    }
 
     private fun load(reset: Boolean) {
         val s = _uiState.value
@@ -135,14 +165,18 @@ class RankViewModel @Inject constructor(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
 fun RankScreen(
+    onOpenSearch: (ContentType) -> Unit,
     onOpenDetail: (ContentType, String) -> Unit,
     viewModel: RankViewModel = hiltViewModel(),
 ) {
     val state by viewModel.uiState.collectAsState()
     val gridState = rememberLazyGridState()
+    val einkMode = com.purecopy.reader.core.ui.LocalEinkMode.current
+    var filtersExpanded by remember { mutableStateOf(false) }
+    var einkPage by rememberSaveable(state.contentType, state.dateType) { mutableStateOf(0) }
 
     val shouldLoadMore by remember {
         derivedStateOf {
@@ -165,6 +199,11 @@ fun RankScreen(
                         onSelect = viewModel::selectType,
                     )
                 },
+                actions = {
+                    IconButton(onClick = { onOpenSearch(state.contentType) }) {
+                        Icon(Icons.Rounded.Search, contentDescription = "网络搜索")
+                    }
+                },
             )
         },
     ) { innerPadding ->
@@ -173,7 +212,50 @@ fun RankScreen(
                 .fillMaxSize()
                 .padding(innerPadding),
         ) {
-            LazyRow(
+            if (einkMode) {
+                // 墨水屏：筛选整体向下展开，不做横向滑动
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { filtersExpanded = !filtersExpanded }
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "筛选：${state.dateType.label}" +
+                            if (state.contentType == ContentType.MANGA) " · ${state.audienceType.label}" else "",
+                        style = MaterialTheme.typography.bodyMedium,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Text(if (filtersExpanded) "收起" else "展开", style = MaterialTheme.typography.labelLarge)
+                }
+                if (filtersExpanded) {
+                    androidx.compose.foundation.layout.FlowRow(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        RankDateType.entries.forEach { dt ->
+                            PillFilterChip(
+                                selected = state.dateType == dt,
+                                onClick = { viewModel.selectDate(dt) },
+                                label = dt.label,
+                            )
+                        }
+                        if (state.contentType == ContentType.MANGA) {
+                            AudienceType.entries.forEach { aud ->
+                                FilterChip(
+                                    selected = state.audienceType == aud,
+                                    onClick = { viewModel.selectAudience(aud) },
+                                    label = { Text(aud.label) },
+                                )
+                            }
+                        }
+                    }
+                }
+            } else LazyRow(
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
@@ -186,10 +268,10 @@ fun RankScreen(
                 }
                 if (state.contentType == ContentType.MANGA) {
                     items(AudienceType.entries) { aud ->
-                        FilterChip(
+                        PillFilterChip(
                             selected = state.audienceType == aud,
                             onClick = { viewModel.selectAudience(aud) },
-                            label = { Text(aud.label) },
+                            label = aud.label,
                         )
                     }
                 }
@@ -201,6 +283,25 @@ fun RankScreen(
                     ErrorRetryView(message = state.error!!, onRetry = viewModel::retry)
                 }
                 state.items.isEmpty() -> EmptyStateView("暂无榜单数据")
+                einkMode -> {
+                    // 墨水屏：按钮整页翻，翻到最后一页时补拉下一批
+                    com.purecopy.reader.core.ui.EinkPagedGrid(
+                        itemCount = state.items.size,
+                        page = einkPage,
+                        onPageChange = { page -> einkPage = page },
+                        onLastPage = {
+                            if (state.hasMore && !state.isLoadingMore) viewModel.loadMore()
+                        },
+                        modifier = Modifier.fillMaxSize(),
+                    ) { index ->
+                        val work = state.items.getOrNull(index) ?: return@EinkPagedGrid
+                        WorkGridCard(
+                            work = work,
+                            badgeText = "#${index + 1}",
+                            onClick = { onOpenDetail(work.contentType, work.pathWord) },
+                        )
+                    }
+                }
                 else -> {
                     LazyVerticalGrid(
                         columns = GridCells.Adaptive(minSize = 94.dp),

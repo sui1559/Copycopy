@@ -7,6 +7,7 @@ import com.purecopy.reader.core.network.HostHealthManager
 import com.purecopy.reader.core.network.NetworkClientManager
 import com.purecopy.reader.core.network.WebViewFallbackExtractor
 import com.purecopy.reader.core.text.ChineseConverter
+import com.purecopy.reader.core.time.FriendlyTime
 import com.purecopy.reader.domain.model.AudienceType
 import com.purecopy.reader.domain.model.ChapterGroupMeta
 import com.purecopy.reader.domain.model.ChapterItem
@@ -85,7 +86,6 @@ class CopyMangaSource @Inject constructor(
     private val filterCache = TtlCache<String, FilterOptions>(30 * 60 * 1000L, 16)
     private val detailCache = TtlCache<String, WorkDetail>(5 * 60 * 1000L, 128)
     private val chaptersCache = TtlCache<String, List<ChapterItem>>(5 * 60 * 1000L, 128)
-    private val mangaPagesCache = TtlCache<String, MangaChapterContent>(20 * 60 * 1000L, 64)
     private val webHtmlCache = TtlCache<String, String>(60 * 1000L, 32)
 
     private suspend fun isT2S(): Boolean = prefs.current().convertTraditionalToSimplified
@@ -405,7 +405,12 @@ class CopyMangaSource @Inject constructor(
             "limit" to limit.toString(),
             "offset" to offset.toString(),
         )
-        if (filter.theme.isNotBlank()) params["theme"] = filter.theme
+        // Verified against the live v3 API: `theme` is SINGLE-valued. Sending a comma
+        // separated list ("a,b") returns 0 results and repeating the parameter only keeps
+        // the last value. Multi-tag AND therefore has to be composed by the caller
+        // (see CategoryViewModel), this layer always filters by the first theme.
+        val themes = filter.themes.filter { it.isNotBlank() }.distinct()
+        if (themes.isNotEmpty()) params["theme"] = themes.first()
 
         return when (type) {
             ContentType.MANGA -> {
@@ -505,32 +510,79 @@ class CopyMangaSource @Inject constructor(
         }
     }
 
-    override suspend fun getWorkDetail(type: ContentType, pathWord: String): WorkDetail {
+    override suspend fun getWorkDetail(
+        type: ContentType,
+        pathWord: String,
+        forceRefresh: Boolean,
+    ): WorkDetail {
         val t2s = isT2S()
         val cacheKey = "${type.name}:$pathWord:$t2s"
-        detailCache.get(cacheKey)?.let { return it }
+        if (!forceRefresh) detailCache.get(cacheKey)?.let { return it }
 
         val encoded = encodePath(pathWord)
         val detail = when (type) {
             ContentType.MANGA -> {
                 // Fast HOT channel first (~450ms direct JSON with ALL groups), fallback to COPY API -> Web HTML
-                runCatching {
+                val fast = runCatching {
                     val r = hotGet("/api/v3/comic2/$encoded", mapOf("platform" to "3"))
                     CopyMangaParser.parseMangaDetail(r, t2s)
-                }.recoverCatching {
-                    val r = apiGet("/api/v3/comic2/$encoded")
-                    CopyMangaParser.parseMangaDetail(r, t2s)
-                }.getOrElse {
-                    fetchMangaDetailFromWeb(pathWord, t2s)
+                }.getOrNull()
+                // 镜像偶发只回精简详情（状态 / 更新时间是空串）：补一次官方接口。
+                // 缺「最近更新」也补：否则详情页那一行时有时无，只能靠目录时间硬撑
+                val official = if (fast == null || fast.statusDisplay.isBlank() || !fast.hasUpdateTime()) {
+                    runCatching {
+                        val r = apiGet("/api/v3/comic2/$encoded")
+                        CopyMangaParser.parseMangaDetail(r, t2s)
+                    }.getOrNull()
+                } else {
+                    null
                 }
+                val candidates = listOfNotNull(fast, official)
+                // 优先「状态与时间都有」的那份，其次任意一份，最后才走网页兜底
+                candidates.firstOrNull { !it.looksThin() && it.hasUpdateTime() }
+                    ?: candidates.firstOrNull { !it.looksThin() }
+                    ?: fast
+                    ?: official
+                    ?: fetchMangaDetailFromWeb(pathWord, t2s)
             }
             ContentType.NOVEL -> {
                 val results = apiGet("/api/v3/book/$encoded")
                 CopyMangaParser.parseNovelDetail(results, t2s)
             }
         }
-        detailCache.put(cacheKey, detail)
+        // 缺时间的详情不进 5 分钟内存缓存：否则退出再进来还是同一份，
+        // 用户看到的就是「最近更新一直不出来，重进也没用」。
+        if (!detail.looksThin() && detail.hasUpdateTime()) {
+            detailCache.put(cacheKey, detail)
+        }
         return detail
+    }
+
+    /** 状态与更新时间都空，说明这份详情大概率来自降级/兜底解析。 */
+    private fun WorkDetail.looksThin(): Boolean =
+        statusDisplay.isBlank() && updatedAt.isBlank()
+
+    /** 时间字段是不是一个真能解析的日期（格式差异也算有）。 */
+    private fun WorkDetail.hasUpdateTime(): Boolean = FriendlyTime.isUsableDate(updatedAt)
+
+    /**
+     * 网页端改版后旧的 class 选择器已经失效，这里按优先级尝试多种写法，
+     * 覆盖 SSR 页面、SPA 内联 JSON 与 og:image 三种来源（issue：详情页封面空白）。
+     */
+    private fun extractCoverFromHtml(html: String): String {
+        val patterns = listOf(
+            """class="[^"]*(?:comicParticulars-left-img|comicCover|comic-cover|cover)[^"]*"[\s\S]{0,300}?(?:data-src|data-original|src)="([^"]+)""",
+            """<meta\s+(?:property|name)="og:image"\s+content="([^"]+)""",
+            """"(?:cover|coverUrl|cover_url|image|img)"\s*:\s*"(https?://[^"]+?)""",
+            """(https?://[^"'\s]+?/(?:cover|cover_img)/[^"'\s]+?\.(?:jpg|jpeg|png|webp))""",
+        )
+        for (pattern in patterns) {
+            val candidate = Regex(pattern).find(html)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+            if (candidate.startsWith("http") && !candidate.contains("logo") && !candidate.contains("favicon")) {
+                return candidate
+            }
+        }
+        return ""
     }
 
     private suspend fun fetchMangaDetailFromWeb(pathWord: String, t2s: Boolean): WorkDetail = withContext(Dispatchers.IO) {
@@ -539,10 +591,7 @@ class CopyMangaSource @Inject constructor(
             .find(html)?.groupValues?.getOrNull(1)
             ?: Regex("""<title>([^<]+)</title>""").find(html)?.groupValues?.getOrNull(1)?.substringBefore("-")?.trim()
             ?: pathWord
-        val cover = Regex("""class="comicParticulars-left-img"[\s\S]{0,400}?data-src="([^"]+)"""")
-            .find(html)?.groupValues?.getOrNull(1)
-            ?: Regex("""<meta\s+property="og:image"\s+content="([^"]+)"""")
-                .find(html)?.groupValues?.getOrNull(1).orEmpty()
+        val cover = extractCoverFromHtml(html).ifBlank { CoverMemo.get(pathWord) }
         val brief = Regex("""class="intro"[^>]*>([\s\S]*?)</p>""")
             .find(html)?.groupValues?.getOrNull(1)
             ?.replace(Regex("<[^>]+>"), "")?.trim().orEmpty()
@@ -686,6 +735,10 @@ class CopyMangaSource @Inject constructor(
                 groupPathWord = groupPathWord,
                 prevId = ids.getOrNull(idx - 1),
                 nextId = ids.getOrNull(idx + 1),
+                // 网页目录里有时带时间字段：有就带上，作品级时间缺失时能顶一下
+                updatedAt = obj["datetime_created"]?.jsonPrimitive?.content
+                    ?: obj["datetime_updated"]?.jsonPrimitive?.content
+                    ?: "",
             )
         }
     }
@@ -694,9 +747,6 @@ class CopyMangaSource @Inject constructor(
         pathWord: String,
         chapterId: String,
     ): MangaChapterContent {
-        val cacheKey = "$pathWord:$chapterId"
-        mangaPagesCache.get(cacheKey)?.let { return it }
-
         val t2s = isT2S()
         val encoded = encodePath(pathWord)
         val chap = encodePath(chapterId)
@@ -707,10 +757,7 @@ class CopyMangaSource @Inject constructor(
             CopyMangaParser.parseMangaChapterDetail(r, t2s)
         }.getOrNull()
 
-        if (fromHot != null && fromHot.pages.isNotEmpty()) {
-            mangaPagesCache.put(cacheKey, fromHot)
-            return fromHot
-        }
+        if (fromHot != null && fromHot.pages.isNotEmpty()) return fromHot
 
         // 2) Fallback: Copy API v3
         val fromApi = runCatching {
@@ -721,17 +768,11 @@ class CopyMangaSource @Inject constructor(
             CopyMangaParser.parseMangaChapterDetail(results, t2s)
         }.getOrNull()
 
-        if (fromApi != null && fromApi.pages.isNotEmpty()) {
-            mangaPagesCache.put(cacheKey, fromApi)
-            return fromApi
-        }
+        if (fromApi != null && fromApi.pages.isNotEmpty()) return fromApi
 
         // 3) Fallback: Web AES decrypt
         val fromWeb = runCatching { fetchMangaChapterFromWeb(pathWord, chapterId, t2s) }.getOrNull()
-        if (fromWeb != null && fromWeb.pages.isNotEmpty()) {
-            mangaPagesCache.put(cacheKey, fromWeb)
-            return fromWeb
-        }
+        if (fromWeb != null && fromWeb.pages.isNotEmpty()) return fromWeb
 
         // 4) Last resort: Ad-blocked WebView
         if (prefs.current().enableWebViewFallback) {
@@ -746,7 +787,6 @@ class CopyMangaSource @Inject constructor(
                     chapterName = chapterId,
                     pages = urls.mapIndexed { idx, u -> MangaPage(idx, u) },
                 )
-                mangaPagesCache.put(cacheKey, res)
                 return res
             }
         }
@@ -808,9 +848,20 @@ class CopyMangaSource @Inject constructor(
     override suspend fun getNovelChapterContent(
         pathWord: String,
         volumeId: String,
+        rawBody: Boolean,
     ): NovelChapterContent {
-        val t2sTitle = isT2S()
-        val t2sBody = isNovelT2S()
+        // 章节内容缓存由 ReaderSessionCache 统一按「前/本/后 3 卷」管理，书源只负责取数。
+        val t2sTitle = if (rawBody) false else isT2S()
+        val t2sBody = if (rawBody) false else isNovelT2S()
+        return fetchNovelChapterContent(pathWord, volumeId, t2sTitle, t2sBody)
+    }
+
+    private suspend fun fetchNovelChapterContent(
+        pathWord: String,
+        volumeId: String,
+        t2sTitle: Boolean,
+        t2sBody: Boolean,
+    ): NovelChapterContent {
         val results = apiGet("/api/v3/book/${encodePath(pathWord)}/volume/${encodePath(volumeId)}")
         val raw = CopyMangaParser.parseNovelVolumeDetail(results, t2sTitle)
         if (raw.isLocked || raw.txtAddr.isBlank()) {
@@ -820,15 +871,17 @@ class CopyMangaSource @Inject constructor(
                     jsExtractScript = "document.body ? document.body.innerText : ''",
                 )
                 if (!fallbackText.isNullOrBlank() && fallbackText.length > 80) {
-                    val blocks = fallbackText.lines()
-                        .map { it.trim() }
-                        .filter { it.isNotEmpty() }
-                        .mapIndexed { idx, line ->
-                            NovelBlock.Paragraph(
-                                text = ChineseConverter.toSimplified(line, t2sBody),
-                                charOffset = idx * 40,
-                            )
-                        }
+                    val blocks = withContext(Dispatchers.Default) {
+                        fallbackText.lines()
+                            .map { it.trim() }
+                            .filter { it.isNotEmpty() }
+                            .mapIndexed { idx, line ->
+                                NovelBlock.Paragraph(
+                                    text = ChineseConverter.toSimplified(line, t2sBody),
+                                    charOffset = idx * 40,
+                                )
+                            }
+                    }
                     return NovelChapterContent(
                         volumeId = raw.volumeId.ifBlank { volumeId },
                         volumeName = raw.volumeName,
@@ -850,29 +903,35 @@ class CopyMangaSource @Inject constructor(
         }
 
         val bytes = fetchContentBytes(raw.txtAddr)
-        val decoded = NovelTextParser.decodeBytes(bytes, raw.txtEncoding)
-        val parsed = NovelTextParser.buildVolumeContent(
-            volumeId = raw.volumeId.ifBlank { volumeId },
-            volumeName = raw.volumeName,
-            prevVolumeId = raw.prevId,
-            nextVolumeId = raw.nextId,
-            rawText = decoded,
-            entries = raw.entries,
-            encoding = raw.txtEncoding,
-        )
-        if (!t2sBody) return parsed
-        return parsed.copy(
-            blocks = parsed.blocks.map { block ->
-                when (block) {
-                    is NovelBlock.Heading -> block.copy(title = ChineseConverter.toSimplified(block.title, true))
-                    is NovelBlock.Paragraph -> block.copy(text = ChineseConverter.toSimplified(block.text, true))
-                    is NovelBlock.Illustration -> block.copy(caption = ChineseConverter.toSimplified(block.caption, true))
-                }
-            },
-            sectionTitles = parsed.sectionTitles.map { (title, idx) ->
-                ChineseConverter.toSimplified(title, true) to idx
-            },
-        )
+        // 解码与繁简转换是纯 CPU 工作，别压在调用方主线程上（大卷正文会卡首帧）
+        return withContext(Dispatchers.Default) {
+            val decoded = NovelTextParser.decodeBytes(bytes, raw.txtEncoding)
+            val parsed = NovelTextParser.buildVolumeContent(
+                volumeId = raw.volumeId.ifBlank { volumeId },
+                volumeName = raw.volumeName,
+                prevVolumeId = raw.prevId,
+                nextVolumeId = raw.nextId,
+                rawText = decoded,
+                entries = raw.entries,
+                encoding = raw.txtEncoding,
+            )
+            if (!t2sBody) {
+                parsed
+            } else {
+                parsed.copy(
+                    blocks = parsed.blocks.map { block ->
+                        when (block) {
+                            is NovelBlock.Heading -> block.copy(title = ChineseConverter.toSimplified(block.title, true))
+                            is NovelBlock.Paragraph -> block.copy(text = ChineseConverter.toSimplified(block.text, true))
+                            is NovelBlock.Illustration -> block.copy(caption = ChineseConverter.toSimplified(block.caption, true))
+                        }
+                    },
+                    sectionTitles = parsed.sectionTitles.map { (title, idx) ->
+                        ChineseConverter.toSimplified(title, true) to idx
+                    },
+                )
+            }
+        }
     }
 
     override suspend fun login(

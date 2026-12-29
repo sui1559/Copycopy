@@ -1,7 +1,10 @@
 package com.purecopy.reader.core.ui.components
 
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -9,14 +12,17 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.BrokenImage
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.Badge
 import androidx.compose.material3.Button
@@ -31,16 +37,22 @@ import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.painter.ColorPainter
+import androidx.compose.ui.graphics.vector.rememberVectorPainter
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import coil3.compose.SubcomposeAsyncImage
+import coil3.compose.AsyncImage
 import com.purecopy.reader.domain.model.ContentType
 import com.purecopy.reader.domain.model.WorkSummary
 
@@ -55,19 +67,42 @@ fun ContentTypeSegmentedBar(
         ContentType.MANGA to "漫画",
         ContentType.NOVEL to "轻小说",
     )
+    val eink = com.purecopy.reader.core.ui.LocalEinkMode.current
     SingleChoiceSegmentedButtonRow(modifier = modifier.width(172.dp)) {
         options.forEachIndexed { index, (type, label) ->
+            val isSelected = selected == type
             SegmentedButton(
-                selected = selected == type,
+                selected = isSelected,
                 onClick = { onSelect(type) },
                 shape = SegmentedButtonDefaults.itemShape(index = index, count = options.size),
+                // 墨水屏：选中项反白（黑底白字），未选中白底黑框——灰阶下也能一眼分辨
+                colors = if (eink) {
+                    SegmentedButtonDefaults.colors(
+                        activeContainerColor = Color.Black,
+                        activeContentColor = Color.White,
+                        activeBorderColor = Color.Black,
+                        inactiveContainerColor = Color.White,
+                        inactiveContentColor = Color.Black,
+                        inactiveBorderColor = Color(0xFF6B6B6B),
+                    )
+                } else {
+                    SegmentedButtonDefaults.colors()
+                },
                 icon = {},
-                label = { Text(label, maxLines = 1, softWrap = false) },
+                label = {
+                    Text(
+                        label,
+                        maxLines = 1,
+                        softWrap = false,
+                        fontWeight = if (eink && isSelected) FontWeight.Bold else FontWeight.Normal,
+                    )
+                },
             )
         }
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun WorkGridCard(
     work: WorkSummary,
@@ -75,51 +110,80 @@ fun WorkGridCard(
     modifier: Modifier = Modifier,
     badgeText: String? = null,
     showUpdateDot: Boolean = false,
+    onLongClick: (() -> Unit)? = null,
+    /** 批量选择模式下的选中态（描边 + 左上角勾选圆标） */
+    selected: Boolean = false,
+    /** 批量选择模式：墨水屏下未选中的卡片也显示空心圆框，明确提示可点选 */
+    selectionMode: Boolean = false,
 ) {
+    val eink = com.purecopy.reader.core.ui.LocalEinkMode.current
+    val placeholderColor = MaterialTheme.colorScheme.surfaceContainerHigh
+    val placeholderPainter = remember(placeholderColor) { ColorPainter(placeholderColor) }
+    var loadFailed by remember(work.cover) { mutableStateOf(false) }
+
     Card(
         modifier = modifier
             .fillMaxWidth()
-            .clickable(onClick = onClick),
+            // 墨水屏：卡片填满整行高度，避免行内留下一条空白
+            .then(if (eink) Modifier.fillMaxHeight() else Modifier)
+            .then(
+                if (selected) {
+                    Modifier.border(
+                        width = 2.dp,
+                        color = MaterialTheme.colorScheme.primary,
+                        shape = RoundedCornerShape(10.dp),
+                    )
+                } else {
+                    Modifier
+                },
+            )
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick),
         shape = RoundedCornerShape(10.dp),
         colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+            containerColor = if (selected) {
+                MaterialTheme.colorScheme.secondaryContainer
+            } else {
+                MaterialTheme.colorScheme.surfaceContainerLow
+            },
         ),
     ) {
-        Column {
+        Column(modifier = if (eink) Modifier.fillMaxSize() else Modifier) {
             Box(
+                // 墨水屏：图片吃掉「行高 − 文字块」的剩余高度（整页 4×3 才放得下），
+                // 普通包仍按封面比例排，卡片高度由内容决定
                 modifier = Modifier
                     .fillMaxWidth()
-                    .aspectRatio(0.73f)
+                    .then(if (eink) Modifier.weight(1f) else Modifier.aspectRatio(0.73f))
                     .clip(RoundedCornerShape(topStart = 10.dp, topEnd = 10.dp)),
             ) {
-                SubcomposeAsyncImage(
+                // AsyncImage instead of SubcomposeAsyncImage: the subcompose-based variant
+                // costs a layout+measure pass per list item and was the main cause of the
+                // low frame rate while scrolling the grid-heavy pages (issue #4).
+                AsyncImage(
                     model = work.cover,
                     contentDescription = work.title,
                     contentScale = ContentScale.Crop,
                     alignment = Alignment.TopCenter,
+                    // 墨水屏：封面直接压成灰度，彩色会糊成脏灰
+                    colorFilter = if (eink) com.purecopy.reader.core.ui.EinkGrayscale else null,
+                    placeholder = placeholderPainter,
+                    error = placeholderPainter,
+                    onSuccess = { loadFailed = false },
+                    onError = { loadFailed = true },
                     modifier = Modifier.fillMaxSize(),
-                    loading = {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .background(MaterialTheme.colorScheme.surfaceContainerHigh),
-                        )
-                    },
-                    error = {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .background(MaterialTheme.colorScheme.surfaceContainerHigh),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.BrokenImage,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                    },
                 )
+
+                // The plain AsyncImage API has no subcomposable error slot, so the
+                // "broken image" hint is drawn as an overlay instead (tinted properly,
+                // otherwise it is invisible on the dark theme).
+                if (loadFailed) {
+                    Icon(
+                        imageVector = Icons.Rounded.BrokenImage,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.align(Alignment.Center),
+                    )
+                }
 
                 if (badgeText != null) {
                     Box(
@@ -150,6 +214,36 @@ fun WorkGridCard(
                     }
                 }
 
+                if (selected) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(5.dp)
+                            .size(22.dp)
+                            .clip(CircleShape)
+                            .background(MaterialTheme.colorScheme.primary),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Check,
+                            contentDescription = "已选中",
+                            tint = MaterialTheme.colorScheme.onPrimary,
+                            modifier = Modifier.size(15.dp),
+                        )
+                    }
+                } else if (eink && selectionMode) {
+                    // 墨水屏批量选择：未选中卡片左上角给空心圆提示，选中后变实心黑底白勾
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(5.dp)
+                            .size(22.dp)
+                            .clip(CircleShape)
+                            .background(Color.White)
+                            .border(1.5.dp, Color.Black, CircleShape),
+                    )
+                }
+
                 val caption = work.lastChapterName ?: work.statusDisplay
                 if (caption.isNotBlank()) {
                     Box(
@@ -177,7 +271,9 @@ fun WorkGridCard(
             Column(modifier = Modifier.padding(horizontal = 6.dp, vertical = 5.dp)) {
                 Text(
                     text = work.title,
-                    style = MaterialTheme.typography.labelMedium,
+                    // 墨水屏：书名放大到正文号，远看也能分辨
+                    style = if (eink) MaterialTheme.typography.bodyMedium
+                    else MaterialTheme.typography.labelMedium,
                     fontWeight = FontWeight.Medium,
                     maxLines = 2,
                     minLines = 2,
@@ -187,7 +283,8 @@ fun WorkGridCard(
                     Spacer(Modifier.height(1.dp))
                     Text(
                         text = work.authors.joinToString(" / "),
-                        style = MaterialTheme.typography.labelSmall,
+                        style = if (eink) MaterialTheme.typography.labelMedium
+                        else MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
